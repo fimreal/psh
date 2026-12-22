@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -33,16 +34,37 @@ type Session struct {
 	sshStdin  io.WriteCloser
 	sshStdout io.Reader
 
-	outputChan chan []byte
-	done       chan struct{}
-	mu         sync.Mutex
-	lineBuf    *bytes.Buffer
-	cols       int
-	rows       int
-	hosts      map[string]HostConfig
+	outputChan  chan []byte
+	readPending []byte
+	done        chan struct{}
+	closeOnce   sync.Once
+	mu          sync.Mutex
+	cols        int
+	rows        int
+	hosts       map[string]HostConfig
+
+	// Local line editor state
+	parser      inputParser
+	line        []rune
+	cursor      int
+	renderedRow int
+	killBuf     []rune
+	lastWasKill bool
+	undoStack   []editSnapshot
+	tabPressed  bool
+
+	// Reverse incremental search state (Ctrl+R / Ctrl+S)
+	searchMode       bool
+	searchQuery      []rune
+	searchIdx        int
+	searchMatch      string
+	searchFailed     bool
+	searchOrigLine   []rune
+	searchOrigCursor int
 
 	// Password prompt state
 	awaitingPassword bool
+	passwordBuf      []rune
 	pendingSSHUser   string
 	pendingSSHHost   string
 	pendingSSHPort   int
@@ -59,35 +81,81 @@ type Session struct {
 	showHostKeyDigest bool // Show fingerprint when connecting
 
 	// Command history
-	cmdHistory []string
-	historyIdx int
-	savedLine  string // line saved before browsing history
+	historyStore *HistoryStore
+	cmdHistory   []string
+	historyIdx   int
+	savedLine    string // line saved before browsing history
 
 	// Callback for SSH connection
 	OnSSHConnect func(host string)
 }
 
-// NewSession creates a restricted shell session
+// NewSession creates a restricted shell session with in-memory history.
 func NewSession(blacklist []string, strictHostKey, showHostKeyDigest bool) *Session {
+	return NewSessionWithHistory(blacklist, strictHostKey, showHostKeyDigest, nil)
+}
+
+// NewSessionWithHistory creates a restricted shell session backed by an optional shared HistoryStore.
+func NewSessionWithHistory(blacklist []string, strictHostKey, showHostKeyDigest bool, historyStore *HistoryStore) *Session {
 	s := &Session{
 		outputChan:        make(chan []byte, 256),
 		done:              make(chan struct{}),
-		lineBuf:           &bytes.Buffer{},
 		cols:              80,
 		rows:              24,
 		hosts:             make(map[string]HostConfig),
 		sshBlacklist:      parseBlacklist(blacklist),
 		strictHostKey:     strictHostKey,
 		showHostKeyDigest: showHostKeyDigest,
+		historyStore:      historyStore,
+		searchIdx:         -1,
+	}
+	if historyStore != nil {
+		s.cmdHistory = historyStore.Snapshot()
+		s.historyIdx = len(s.cmdHistory)
 	}
 	s.loadSSHConfig()
 	return s
+}
+
+func (s *Session) emit(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	select {
+	case s.outputChan <- cp:
+	case <-s.done:
+	}
+}
+
+func (s *Session) closeDone() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+	})
+}
+
+// IsAwaitingPassword reports whether the session is currently reading an SSH password.
+func (s *Session) IsAwaitingPassword() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.awaitingPassword
+}
+
+func (s *Session) isConnecting() bool {
+	s.connectCancelMu.Lock()
+	defer s.connectCancelMu.Unlock()
+	return s.connecting
 }
 
 // parseBlacklist converts CIDR strings to IPNet slices
 func parseBlacklist(cidrs []string) []*net.IPNet {
 	var nets []*net.IPNet
 	for _, cidr := range cidrs {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			continue
+		}
 		_, ipNet, err := net.ParseCIDR(cidr)
 		if err != nil {
 			log.Warnw("Invalid CIDR in SSH blacklist", "cidr", cidr, "error", err)
@@ -126,14 +194,20 @@ func (s *Session) Start() {
 var helpText = "\r\nAvailable Commands:\r\n\r\n" +
 	"  ssh user@host[:port]       Connect with SSH key\r\n" +
 	"  ssh hostname               Connect using ~/.ssh/config\r\n" +
+	"  history [-c]               Show or clear command history\r\n" +
 	"  help                       Show this help\r\n" +
 	"  clear                      Clear screen\r\n" +
-	"  exit                       Close session\r\n\r\n"
+	"  exit                       Close session\r\n\r\n" +
+	"Shortcuts:\r\n" +
+	"  Up/Down, Ctrl+P/N          Browse command history\r\n" +
+	"  Ctrl+R / Ctrl+S            Reverse / forward history search\r\n" +
+	"  Ctrl+A/E, Left/Right       Move cursor (Alt+B/F by word)\r\n" +
+	"  Ctrl+W/U/K, Ctrl+Y         Kill word/line & yank (paste)\r\n" +
+	"  Ctrl+L, Ctrl+C, Ctrl+D     Clear screen, cancel line, delete/exit\r\n" +
+	"  Tab                        Autocomplete command or SSH host\r\n\r\n"
 
 func (s *Session) printWelcome() {
-	s.outputChan <- []byte("psh - WebSSH Shell\r\n")
-	s.outputChan <- []byte(helpText)
-	s.outputChan <- []byte("$ ")
+	s.emit([]byte("psh - WebSSH Shell\r\n" + helpText + localPrompt))
 }
 
 func (s *Session) loadSSHConfig() {
@@ -211,17 +285,13 @@ func (s *Session) Write(data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Ctrl+C during connection attempt - cancel the connection
-	if len(data) == 1 && data[0] == 0x03 && s.connecting {
-		s.connectCancelMu.Lock()
-		if s.cancelConnect != nil {
-			s.cancelConnect()
-			s.cancelConnect = nil
-		}
-		s.connectCancelMu.Unlock()
-		return nil
+	select {
+	case <-s.done:
+		return io.EOF
+	default:
 	}
 
+	// Pass through directly once connected to remote SSH host.
 	if s.sshClient != nil {
 		if s.sshStdin != nil {
 			if _, err := s.sshStdin.Write(data); err != nil {
@@ -231,154 +301,88 @@ func (s *Session) Write(data []byte) error {
 		return nil
 	}
 
-	// Handle password input
+	// While dialing/handshaking SSH, only Ctrl+C cancels; drop stray typing.
+	if s.isConnecting() {
+		if bytes.Contains(data, []byte{0x03}) {
+			s.connectCancelMu.Lock()
+			if s.cancelConnect != nil {
+				s.cancelConnect()
+				s.cancelConnect = nil
+			}
+			s.connectCancelMu.Unlock()
+		}
+		return nil
+	}
+
+	// Handle password input (never echo, never store in history).
 	if s.awaitingPassword {
-		for _, b := range data {
-			if b == '\n' || b == '\r' {
-				password := s.lineBuf.String()
-				s.lineBuf.Reset()
-				s.savedLine = "" // Clear saved line to prevent password leakage
+		events := s.parser.Feed(data)
+		for _, ev := range events {
+			switch ev.kind {
+			case keyEnter:
+				password := string(s.passwordBuf)
+				s.passwordBuf = nil
+				s.savedLine = ""
 				s.awaitingPassword = false
-				s.outputChan <- []byte("\r\n")
+				s.renderedRow = 0
+				s.emit([]byte("\r\n"))
+				s.setConnecting(true, nil)
 				go s.connectWithPassword(password)
-			} else if b == 127 || b == 8 {
-				if s.lineBuf.Len() > 0 {
-					s.lineBuf.Truncate(s.lineBuf.Len() - 1)
-					// Don't echo anything for password
+				return nil
+			case keyCtrlC, keyCtrlD:
+				s.passwordBuf = nil
+				s.savedLine = ""
+				s.awaitingPassword = false
+				s.pendingSSHUser = ""
+				s.pendingSSHHost = ""
+				s.pendingSSHPort = 0
+				s.pendingSigners = nil
+				s.renderedRow = 0
+				s.emit([]byte("^C\r\n" + localPrompt))
+				return nil
+			case keyBackspace:
+				if len(s.passwordBuf) > 0 {
+					s.passwordBuf = s.passwordBuf[:len(s.passwordBuf)-1]
 				}
-			} else if b >= 32 {
-				s.lineBuf.WriteByte(b)
-				// Don't echo password characters
+			case keyCtrlU:
+				s.passwordBuf = nil
+			case keyRune:
+				s.passwordBuf = append(s.passwordBuf, ev.r)
 			}
 		}
 		return nil
 	}
 
-	// Handle arrow keys for command history (up/down only)
-	if len(data) == 3 && data[0] == 0x1b && data[1] == '[' {
-		switch data[2] {
-		case 'A': // Up arrow
-			s.navigateHistory(-1)
+	events := s.parser.Feed(data)
+	for _, ev := range events {
+		select {
+		case <-s.done:
 			return nil
-		case 'B': // Down arrow
-			s.navigateHistory(1)
-			return nil
+		default:
 		}
-	}
-	// Other escape sequences (ESC key, left/right arrows, etc.)
-	if len(data) >= 1 && data[0] == 0x1b {
-		return nil
-	}
-
-	// Process input data, handling control characters and UTF-8
-	for i := 0; i < len(data); {
-		b := data[i]
-		if b == '\n' || b == '\r' {
-			cmd := strings.TrimSpace(s.lineBuf.String())
-			s.lineBuf.Reset()
-			// Reset history index and save command
-			s.historyIdx = len(s.cmdHistory)
-			s.savedLine = ""
-			if cmd != "" {
-				// Add to history if different from last command
-				if len(s.cmdHistory) == 0 || s.cmdHistory[len(s.cmdHistory)-1] != cmd {
-					s.cmdHistory = append(s.cmdHistory, cmd)
-				}
-				go s.executeCommand(cmd)
-			} else {
-				s.printPrompt()
-			}
-			i++
-		} else if b == 127 || b == 8 {
-			// Backspace - delete last character
-			if s.lineBuf.Len() > 0 {
-				lastBytes := s.lineBuf.Bytes()
-				// Find start of last UTF-8 character
-				j := len(lastBytes) - 1
-				for j > 0 && (lastBytes[j]&0xC0) == 0x80 {
-					j--
-				}
-				s.lineBuf.Truncate(j)
-				s.outputChan <- []byte("\b \b")
-			}
-			i++
-		} else if b >= 32 && b < 127 {
-			// ASCII printable characters
-			s.lineBuf.WriteByte(b)
-			s.outputChan <- []byte{b}
-			i++
-		} else if b >= 0x80 {
-			// UTF-8 multi-byte character: collect all bytes
-			charLen := 1
-			if b >= 0xC0 && b < 0xE0 {
-				charLen = 2
-			} else if b >= 0xE0 && b < 0xF0 {
-				charLen = 3
-			} else if b >= 0xF0 && b < 0xF8 {
-				charLen = 4
-			}
-			if i+charLen <= len(data) {
-				charBytes := data[i : i+charLen]
-				s.lineBuf.Write(charBytes)
-				s.outputChan <- charBytes
-				i += charLen
-			} else {
-				i++
-			}
+		if s.isConnecting() || s.awaitingPassword || s.sshClient != nil {
+			break
+		}
+		if s.searchMode {
+			s.handleSearchEvent(ev)
 		} else {
-			i++
+			s.handleNormalEvent(ev)
 		}
 	}
 
 	return nil
 }
 
-// navigateHistory handles up/down arrow key navigation through command history
-func (s *Session) navigateHistory(direction int) {
-	if len(s.cmdHistory) == 0 {
-		return
-	}
-
-	// Save current line when first navigating
-	if s.historyIdx == len(s.cmdHistory) {
-		s.savedLine = s.lineBuf.String()
-	}
-
-	// Calculate new index
-	newIdx := s.historyIdx + direction
-	if newIdx < 0 {
-		newIdx = 0
-	} else if newIdx > len(s.cmdHistory) {
-		newIdx = len(s.cmdHistory)
-	}
-
-	// If no change, return
-	if newIdx == s.historyIdx {
-		return
-	}
-
-	s.historyIdx = newIdx
-
-	// Clear current line by sending backspaces
-	lineLen := s.lineBuf.Len()
-	for i := 0; i < lineLen; i++ {
-		s.outputChan <- []byte("\b \b")
-	}
-
-	// Set new content
-	var newContent string
-	if newIdx == len(s.cmdHistory) {
-		newContent = s.savedLine
-	} else {
-		newContent = s.cmdHistory[newIdx]
-	}
-
-	s.lineBuf.Reset()
-	s.lineBuf.WriteString(newContent)
-	s.outputChan <- []byte(newContent)
+func (s *Session) setConnecting(connecting bool, cancel context.CancelFunc) {
+	s.connectCancelMu.Lock()
+	s.connecting = connecting
+	s.cancelConnect = cancel
+	s.connectCancelMu.Unlock()
 }
 
-func (s *Session) executeCommand(cmd string) {
+// dispatchCommand runs local built-in commands synchronously and launches SSH asynchronously.
+// Caller holds s.mu.
+func (s *Session) dispatchCommand(cmd string) {
 	parts := strings.Fields(cmd)
 	if len(parts) == 0 {
 		s.printPrompt()
@@ -389,42 +393,89 @@ func (s *Session) executeCommand(cmd string) {
 	case "help", "?":
 		s.showHelp()
 	case "exit", "quit", "logout":
-		s.outputChan <- []byte("\r\nGoodbye!\r\n")
-		close(s.done)
+		s.emit([]byte("\r\nGoodbye!\r\n"))
+		s.closeDone()
+	case "history":
+		s.handleHistoryCommand(parts[1:])
 	case "ssh":
 		if len(parts) < 2 {
-			s.outputChan <- []byte("\r\nUsage: ssh [user@]hostname[:port] or ssh -p port [user@]hostname\r\n")
+			s.emit([]byte("\r\nUsage: ssh [user@]hostname[:port] or ssh -p port [user@]hostname\r\n"))
 			s.printPrompt()
 			return
 		}
 		target, port := parseSSHArgs(parts[1:])
-		s.connectSSH(target, port)
+		if target == "" {
+			s.emit([]byte("\r\nUsage: ssh [user@]hostname[:port] or ssh -p port [user@]hostname\r\n"))
+			s.printPrompt()
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		s.setConnecting(true, cancel)
+		go s.connectSSH(ctx, target, port)
 	case "clear":
-		s.outputChan <- []byte("\x1b[2J\x1b[H")
-		s.printPrompt()
+		s.renderedRow = 0
+		s.emit([]byte("\x1b[2J\x1b[H" + localPrompt))
 	default:
-		s.outputChan <- fmt.Appendf(nil, "\r\nUnknown command: %s\r\n", parts[0])
-		s.outputChan <- []byte("Type 'help' for available commands\r\n")
+		s.emit(fmt.Appendf(nil, "\r\nUnknown command: %s\r\nType 'help' for available commands\r\n", parts[0]))
 		s.printPrompt()
 	}
 }
 
-func (s *Session) showHelp() {
-	s.outputChan <- []byte(helpText)
-
-	if len(s.hosts) > 0 {
-		s.outputChan <- []byte("Configured hosts from ~/.ssh/config:\r\n")
-		for name, h := range s.hosts {
-			s.outputChan <- fmt.Appendf(nil, "  %-15s %s@%s:%d\r\n", name, h.User, h.Hostname, h.Port)
+func (s *Session) handleHistoryCommand(args []string) {
+	if len(args) > 0 && (args[0] == "-c" || args[0] == "--clear") {
+		if s.historyStore != nil {
+			_ = s.historyStore.Clear()
 		}
-		s.outputChan <- []byte("\r\n")
+		s.cmdHistory = nil
+		s.historyIdx = 0
+		s.savedLine = ""
+		s.emit([]byte("\r\nHistory cleared.\r\n"))
+		s.printPrompt()
+		return
 	}
 
-	s.outputChan <- []byte("Examples:\r\n")
-	s.outputChan <- []byte("  ssh root@192.168.1.1\r\n")
-	s.outputChan <- []byte("  ssh -p 2222 admin@server.com\r\n")
-	s.outputChan <- []byte("  ssh admin@server.com:2222\r\n")
-	s.outputChan <- []byte("  ssh myserver\r\n\r\n")
+	if s.historyStore != nil {
+		s.syncHistoryFromStore()
+	}
+	if len(s.cmdHistory) == 0 {
+		s.emit([]byte("\r\n(no history)\r\n"))
+		s.printPrompt()
+		return
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("\r\n")
+	for idx, entry := range s.cmdHistory {
+		fmt.Fprintf(&buf, "  %4d  %s\r\n", idx+1, entry)
+	}
+	s.emit(buf.Bytes())
+	s.printPrompt()
+}
+
+func (s *Session) showHelp() {
+	var buf bytes.Buffer
+	buf.WriteString(helpText)
+
+	if len(s.hosts) > 0 {
+		buf.WriteString("Configured hosts from ~/.ssh/config:\r\n")
+		names := make([]string, 0, len(s.hosts))
+		for name := range s.hosts {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			h := s.hosts[name]
+			fmt.Fprintf(&buf, "  %-15s %s@%s:%d\r\n", name, h.User, h.Hostname, h.Port)
+		}
+		buf.WriteString("\r\n")
+	}
+
+	buf.WriteString("Examples:\r\n")
+	buf.WriteString("  ssh root@192.168.1.1\r\n")
+	buf.WriteString("  ssh -p 2222 admin@server.com\r\n")
+	buf.WriteString("  ssh admin@server.com:2222\r\n")
+	buf.WriteString("  ssh myserver\r\n\r\n")
+	s.emit(buf.Bytes())
 	s.printPrompt()
 }
 
@@ -452,21 +503,35 @@ func parseSSHArgs(args []string) (target string, port int) {
 	return target, port
 }
 
-func (s *Session) connectSSH(target string, explicitPort int) {
+func (s *Session) connectSSH(parentCtx context.Context, target string, explicitPort int) {
+	defer func() {
+		s.setConnecting(false, nil)
+	}()
+
 	var sshUser, host string
 	port := 22
 	var identityFile string
 
-	if hc, ok := s.hosts[target]; ok {
+	s.mu.Lock()
+	hc, ok := s.hosts[target]
+	s.mu.Unlock()
+
+	if ok {
 		sshUser = hc.User
 		host = hc.Hostname
 		port = hc.Port
 		identityFile = hc.IdentityFile
+		if sshUser == "" {
+			sshUser = "root"
+		}
+		if port == 0 {
+			port = 22
+		}
 		// -p parameter overrides config port
 		if explicitPort > 0 {
 			port = explicitPort
 		}
-		s.outputChan <- fmt.Appendf(nil, "\r\nConnecting to %s (%s@%s:%d)...\r\n", target, sshUser, host, port)
+		s.emit(fmt.Appendf(nil, "\r\nConnecting to %s (%s@%s:%d)...\r\n", target, sshUser, host, port))
 	} else {
 		if idx := strings.Index(target, "@"); idx > 0 {
 			sshUser = target[:idx]
@@ -489,12 +554,18 @@ func (s *Session) connectSSH(target string, explicitPort int) {
 			port = explicitPort
 		}
 
-		s.outputChan <- fmt.Appendf(nil, "\r\nConnecting to %s@%s:%d...\r\n", sshUser, host, port)
+		s.emit(fmt.Appendf(nil, "\r\nConnecting to %s@%s:%d...\r\n", sshUser, host, port))
+	}
+
+	if parentCtx.Err() == context.Canceled {
+		s.emit([]byte("\r\nConnection cancelled.\r\n"))
+		s.printPrompt()
+		return
 	}
 
 	// Check if host is blacklisted
 	if s.isBlacklisted(host) {
-		s.outputChan <- []byte("Error: SSH to this address is not allowed (blacklisted)\r\n")
+		s.emit([]byte("Error: SSH to this address is not allowed (blacklisted)\r\n"))
 		s.printPrompt()
 		return
 	}
@@ -526,8 +597,8 @@ func (s *Session) connectSSH(target string, explicitPort int) {
 	s.mu.Unlock()
 
 	if len(signers) > 0 {
-		s.outputChan <- []byte("Trying SSH key authentication...\r\n")
-		s.tryConnect(host, port, []ssh.AuthMethod{ssh.PublicKeys(signers...)})
+		s.emit([]byte("Trying SSH key authentication...\r\n"))
+		s.tryConnectWithFallback(parentCtx, host, port, []ssh.AuthMethod{ssh.PublicKeys(signers...)}, true)
 		return
 	}
 
@@ -537,48 +608,47 @@ func (s *Session) connectSSH(target string, explicitPort int) {
 func (s *Session) promptPassword() {
 	s.mu.Lock()
 	s.awaitingPassword = true
+	s.passwordBuf = nil
+	s.renderedRow = 0
 	s.mu.Unlock()
-	s.outputChan <- []byte("Password: ")
+	s.emit([]byte("Password: "))
 }
 
 func (s *Session) connectWithPassword(password string) {
-	config := &ssh.ClientConfig{
-		User: s.pendingSSHUser,
-		Auth: []ssh.AuthMethod{ssh.Password(password)},
-		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-			return s.verifyHostKey(hostname, key)
-		},
-		Timeout: 10 * time.Second,
+	ctx, cancel := context.WithCancel(context.Background())
+	s.setConnecting(true, cancel)
+	defer func() {
+		cancel()
+		s.setConnecting(false, nil)
+	}()
+
+	s.mu.Lock()
+	host := s.pendingSSHHost
+	port := s.pendingSSHPort
+	s.mu.Unlock()
+
+	s.tryConnectWithFallback(ctx, host, port, []ssh.AuthMethod{ssh.Password(password)}, false)
+}
+
+func (s *Session) tryConnectWithFallback(parentCtx context.Context, host string, port int, authMethods []ssh.AuthMethod, allowPasswordFallback bool) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
-
-	s.tryConnectWithFallback(s.pendingSSHHost, s.pendingSSHPort, config.Auth, false)
-}
-
-func (s *Session) tryConnect(host string, port int, authMethods []ssh.AuthMethod) {
-	s.tryConnectWithFallback(host, port, authMethods, true)
-}
-
-func (s *Session) tryConnectWithFallback(host string, port int, authMethods []ssh.AuthMethod, allowPasswordFallback bool) {
-	// Create context for cancellation
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
 
 	// Store cancel function for Ctrl+C
-	s.connectCancelMu.Lock()
-	s.connecting = true
-	s.cancelConnect = cancel
-	s.connectCancelMu.Unlock()
-
-	// Cleanup on exit
+	s.setConnecting(true, cancel)
 	defer func() {
-		s.connectCancelMu.Lock()
-		s.connecting = false
-		s.cancelConnect = nil
-		s.connectCancelMu.Unlock()
+		s.setConnecting(false, nil)
 	}()
 
+	s.mu.Lock()
+	sshUser := s.pendingSSHUser
+	s.mu.Unlock()
+
 	config := &ssh.ClientConfig{
-		User: s.pendingSSHUser,
+		User: sshUser,
 		Auth: authMethods,
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 			return s.verifyHostKey(hostname, key)
@@ -593,36 +663,39 @@ func (s *Session) tryConnectWithFallback(host string, port int, authMethods []ss
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		if ctx.Err() == context.Canceled {
-			s.outputChan <- []byte("\r\nConnection cancelled.\r\n")
+		if ctx.Err() == context.Canceled || parentCtx.Err() == context.Canceled {
+			s.emit([]byte("\r\nConnection cancelled.\r\n"))
 			s.printPrompt()
 			return
 		}
-		// Check if this was a key auth failure and we should prompt for password
 		if allowPasswordFallback && strings.Contains(err.Error(), "unable to authenticate") {
-			s.outputChan <- []byte("SSH key authentication failed.\r\n")
+			s.emit([]byte("SSH key authentication failed.\r\n"))
 			s.promptPassword()
 			return
 		}
-		s.outputChan <- fmt.Appendf(nil, "\r\nConnection failed: %s\r\n", err)
+		s.emit(fmt.Appendf(nil, "\r\nConnection failed: %s\r\n", err))
 		s.printPrompt()
 		return
 	}
 
-	// Establish SSH connection
+	// Close connection if context is cancelled during SSH handshake
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	stopClose()
 	if err != nil {
-		if ctx.Err() == context.Canceled {
-			s.outputChan <- []byte("\r\nConnection cancelled.\r\n")
+		if ctx.Err() == context.Canceled || parentCtx.Err() == context.Canceled {
+			s.emit([]byte("\r\nConnection cancelled.\r\n"))
 			s.printPrompt()
 			return
 		}
 		if allowPasswordFallback && strings.Contains(err.Error(), "unable to authenticate") {
-			s.outputChan <- []byte("SSH key authentication failed.\r\n")
+			s.emit([]byte("SSH key authentication failed.\r\n"))
 			s.promptPassword()
 			return
 		}
-		s.outputChan <- fmt.Appendf(nil, "\r\nSSH handshake failed: %s\r\n", err)
+		s.emit(fmt.Appendf(nil, "\r\nSSH handshake failed: %s\r\n", err))
 		s.printPrompt()
 		return
 	}
@@ -633,7 +706,7 @@ func (s *Session) tryConnectWithFallback(host string, port int, authMethods []ss
 	session, err := client.NewSession()
 	if err != nil {
 		_ = client.Close()
-		s.outputChan <- fmt.Appendf(nil, "\r\nSession error: %s\r\n", err)
+		s.emit(fmt.Appendf(nil, "\r\nSession error: %s\r\n", err))
 		s.printPrompt()
 		return
 	}
@@ -650,7 +723,7 @@ func (s *Session) tryConnectWithFallback(host string, port int, authMethods []ss
 
 	if err := session.RequestPty("xterm-256color", rows, cols, ssh.TerminalModes{}); err != nil {
 		_ = client.Close()
-		s.outputChan <- fmt.Appendf(nil, "\r\nPTY request failed: %s\r\n", err)
+		s.emit(fmt.Appendf(nil, "\r\nPTY request failed: %s\r\n", err))
 		s.printPrompt()
 		return
 	}
@@ -658,7 +731,7 @@ func (s *Session) tryConnectWithFallback(host string, port int, authMethods []ss
 	// Start shell
 	if err := session.Shell(); err != nil {
 		_ = client.Close()
-		s.outputChan <- fmt.Appendf(nil, "\r\nShell start failed: %s\r\n", err)
+		s.emit(fmt.Appendf(nil, "\r\nShell start failed: %s\r\n", err))
 		s.printPrompt()
 		return
 	}
@@ -668,9 +741,10 @@ func (s *Session) tryConnectWithFallback(host string, port int, authMethods []ss
 	s.sshSess = session
 	s.sshStdin = stdin
 	s.sshStdout = stdout
+	s.parser.Reset()
 	s.mu.Unlock()
 
-	s.outputChan <- []byte("\r\nConnected!\r\n")
+	s.emit([]byte("\r\nConnected!\r\n"))
 
 	// Notify SSH connection
 	if s.OnSSHConnect != nil {
@@ -687,16 +761,19 @@ func (s *Session) sshOutputReader() {
 		case <-s.done:
 			return
 		default:
-			if s.sshStdout == nil {
+			s.mu.Lock()
+			stdout := s.sshStdout
+			s.mu.Unlock()
+			if stdout == nil {
 				return
 			}
-			n, err := s.sshStdout.Read(buf)
+			n, err := stdout.Read(buf)
 			if n > 0 {
-				s.outputChan <- append([]byte(nil), buf[:n]...)
+				s.emit(buf[:n])
 			}
 			if err != nil {
 				s.disconnectSSH()
-				s.outputChan <- []byte("\r\nSSH session closed.\r\n")
+				s.emit([]byte("\r\nSSH session closed.\r\n"))
 				s.printPrompt()
 				return
 			}
@@ -718,6 +795,8 @@ func (s *Session) disconnectSSH() {
 	}
 	s.sshStdin = nil
 	s.sshStdout = nil
+	s.parser.Reset()
+	s.renderedRow = 0
 }
 
 func (s *Session) verifyHostKey(hostname string, key ssh.PublicKey) error {
@@ -728,18 +807,16 @@ func (s *Session) verifyHostKey(hostname string, key ssh.PublicKey) error {
 
 	// Show fingerprint for transparency (helps detect MITM)
 	if s.showHostKeyDigest {
-		s.outputChan <- fmt.Appendf(nil, "\r\nHost key: %s %s\r\n", key.Type(), fingerprint)
+		s.emit(fmt.Appendf(nil, "\r\nHost key: %s %s\r\n", key.Type(), fingerprint))
 	}
 
 	// Check if known_hosts exists
 	if _, err := os.Stat(knownHostsPath); os.IsNotExist(err) {
 		if s.strictHostKey {
-			s.outputChan <- []byte("Error: Unknown host key and strict mode enabled.\r\n")
-			s.outputChan <- []byte("Add the host to ~/.ssh/known_hosts manually or disable strict mode.\r\n")
-			s.printPrompt()
+			s.emit([]byte("Error: Unknown host key and strict mode enabled.\r\nAdd the host to ~/.ssh/known_hosts manually or disable strict mode.\r\n"))
 			return fmt.Errorf("unknown host key (strict mode)")
 		}
-		s.outputChan <- fmt.Appendf(nil, "New host for %s - auto-accepting\r\n", hostname)
+		s.emit(fmt.Appendf(nil, "New host for %s - auto-accepting\r\n", hostname))
 		return s.addHostKey(hostname, key, knownHostsPath)
 	}
 
@@ -747,8 +824,7 @@ func (s *Session) verifyHostKey(hostname string, key ssh.PublicKey) error {
 	data, err := os.ReadFile(knownHostsPath)
 	if err != nil {
 		if s.strictHostKey {
-			s.outputChan <- []byte("Error: Cannot read known_hosts and strict mode enabled.\r\n")
-			s.printPrompt()
+			s.emit([]byte("Error: Cannot read known_hosts and strict mode enabled.\r\n"))
 			return fmt.Errorf("cannot read known_hosts (strict mode)")
 		}
 		return s.addHostKey(hostname, key, knownHostsPath)
@@ -772,10 +848,7 @@ func (s *Session) verifyHostKey(hostname string, key ssh.PublicKey) error {
 						return nil // Key matches
 					}
 					// Key mismatch - potential MITM attack
-					s.outputChan <- []byte("\r\n\x1b[31mWARNING: HOST KEY MISMATCH!\x1b[0m\r\n")
-					s.outputChan <- []byte("This could indicate a man-in-the-middle attack.\r\n")
-					s.outputChan <- []byte("Remove the old key from ~/.ssh/known_hosts if this is expected.\r\n")
-					s.printPrompt()
+					s.emit([]byte("\r\n\x1b[31mWARNING: HOST KEY MISMATCH!\x1b[0m\r\nThis could indicate a man-in-the-middle attack.\r\nRemove the old key from ~/.ssh/known_hosts if this is expected.\r\n"))
 					return fmt.Errorf("host key mismatch for %s", hostname)
 				}
 			}
@@ -784,15 +857,12 @@ func (s *Session) verifyHostKey(hostname string, key ssh.PublicKey) error {
 
 	// Key not found
 	if s.strictHostKey {
-		s.outputChan <- fmt.Appendf(nil, "Error: Unknown host key for %s (strict mode)\r\n", hostname)
-		s.outputChan <- []byte("Add to known_hosts manually or connect without strict mode.\r\n")
-		s.printPrompt()
+		s.emit(fmt.Appendf(nil, "Error: Unknown host key for %s (strict mode)\r\nAdd to known_hosts manually or connect without strict mode.\r\n", hostname))
 		return fmt.Errorf("unknown host key (strict mode)")
 	}
 
 	// Auto-accept new key (default behavior for compatibility)
-	s.outputChan <- fmt.Appendf(nil, "New host key for %s\r\n", hostname)
-	s.outputChan <- []byte("Accepting and adding to known_hosts...\r\n")
+	s.emit(fmt.Appendf(nil, "New host key for %s\r\nAccepting and adding to known_hosts...\r\n", hostname))
 	return s.addHostKey(hostname, key, knownHostsPath)
 }
 
@@ -818,13 +888,34 @@ func (s *Session) addHostKey(hostname string, key ssh.PublicKey, knownHostsPath 
 }
 
 func (s *Session) printPrompt() {
-	s.outputChan <- []byte("\r\n$ ")
+	s.renderedRow = 0
+	s.emit([]byte("\r\n" + localPrompt))
 }
 
 func (s *Session) Read(buf []byte) (int, error) {
+	if len(s.readPending) > 0 {
+		n := copy(buf, s.readPending)
+		s.readPending = s.readPending[n:]
+		return n, nil
+	}
+
+	// Prefer draining already-buffered output before reporting EOF on closed session.
 	select {
 	case data := <-s.outputChan:
 		n := copy(buf, data)
+		if n < len(data) {
+			s.readPending = append(s.readPending[:0], data[n:]...)
+		}
+		return n, nil
+	default:
+	}
+
+	select {
+	case data := <-s.outputChan:
+		n := copy(buf, data)
+		if n < len(data) {
+			s.readPending = append(s.readPending[:0], data[n:]...)
+		}
 		return n, nil
 	case <-s.done:
 		return 0, io.EOF
@@ -835,6 +926,14 @@ func (s *Session) Resize(cols, rows int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if cols <= 0 {
+		cols = 80
+	}
+	if rows <= 0 {
+		rows = 24
+	}
+
+	colsChanged := s.cols != cols
 	s.cols = cols
 	s.rows = rows
 
@@ -842,17 +941,40 @@ func (s *Session) Resize(cols, rows int) error {
 		// WindowChange takes (h, w) = (rows, cols)
 		return s.sshSess.WindowChange(rows, cols)
 	}
+
+	// Reflow active local editor line cleanly when terminal width changes.
+	if colsChanged && s.sshClient == nil && !s.isConnecting() && !s.awaitingPassword && (len(s.line) > 0 || s.searchMode) {
+		var prompt string
+		var content []rune
+		var cursorIdx int
+		if s.searchMode {
+			prompt, content, cursorIdx = s.searchDisplayState()
+		} else {
+			prompt, content, cursorIdx = localPrompt, s.line, s.cursor
+		}
+		if cursorIdx > len(content) {
+			cursorIdx = len(content)
+		}
+		curRow, _, curPending := cursorPosAfterText(prompt+string(content[:cursorIdx]), cols)
+		if curPending && cursorIdx < len(content) {
+			curRow++
+		}
+		s.renderedRow = curRow
+		s.redraw()
+	}
+
 	return nil
 }
 
 func (s *Session) Close() error {
-	select {
-	case <-s.done:
-		return nil
-	default:
-		close(s.done)
+	s.connectCancelMu.Lock()
+	if s.cancelConnect != nil {
+		s.cancelConnect()
+		s.cancelConnect = nil
 	}
+	s.connectCancelMu.Unlock()
 
+	s.closeDone()
 	s.disconnectSSH()
 	return nil
 }

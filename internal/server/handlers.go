@@ -10,6 +10,7 @@ import (
 
 	"github.com/fimreal/psh/internal/audit"
 	"github.com/fimreal/psh/internal/auth"
+	"github.com/fimreal/psh/internal/shell"
 	"github.com/fimreal/psh/static"
 	"github.com/gin-gonic/gin"
 )
@@ -24,9 +25,10 @@ type Handler struct {
 	strictHostKey     bool
 	showHostKeyDigest bool
 	devMode           bool
+	historyStore      *shell.HistoryStore
 }
 
-func NewHandler(authService *auth.Service, auditLogger *audit.Logger, jwtExpire int, loginLimiter *auth.LoginLimiter, sessionManager *auth.SessionManager, sshBlacklist []string, strictHostKey, showHostKeyDigest bool, devMode bool) *Handler {
+func NewHandler(authService *auth.Service, auditLogger *audit.Logger, jwtExpire int, loginLimiter *auth.LoginLimiter, sessionManager *auth.SessionManager, sshBlacklist []string, strictHostKey, showHostKeyDigest bool, devMode bool, historyStore *shell.HistoryStore) *Handler {
 	return &Handler{
 		authService:       authService,
 		auditLogger:       auditLogger,
@@ -37,6 +39,7 @@ func NewHandler(authService *auth.Service, auditLogger *audit.Logger, jwtExpire 
 		strictHostKey:     strictHostKey,
 		showHostKeyDigest: showHostKeyDigest,
 		devMode:           devMode,
+		historyStore:      historyStore,
 	}
 }
 

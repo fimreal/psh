@@ -461,20 +461,23 @@
             });
         }
 
+        function fitAndSyncSize(term, fitAddon, ws) {
+            fitAddon.fit();
+            const dims = fitAddon.proposeDimensions();
+            if (!dims) return;
+            const rows = dims.rows > 1 ? dims.rows - 1 : dims.rows;
+            term.resize(dims.cols, rows);
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows }));
+            }
+        }
+
         function applyFontSize(size) {
             currentFontSize = size;
             localStorage.setItem('psh_fontSize', size);
             sessions.forEach(s => {
                 s.term.options.fontSize = size;
-                s.fitAddon.fit();
-                // Send new dimensions to backend (reduce rows by 1 for bottom margin)
-                const dims = s.fitAddon.proposeDimensions();
-                if (dims && dims.rows > 1) {
-                    s.term.resize(dims.cols, dims.rows - 1);
-                    if (s.ws.readyState === WebSocket.OPEN) {
-                        s.ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows - 1 }));
-                    }
-                }
+                fitAndSyncSize(s.term, s.fitAddon, s.ws);
             });
         }
 
@@ -534,6 +537,11 @@
                 e.stopPropagation();
                 $('settingsPanel').classList.toggle('active');
             };
+            // Sync font size controls with cached localStorage preference
+            const safeFontSize = Math.min(32, Math.max(8, Number.isFinite(currentFontSize) ? currentFontSize : 14));
+            currentFontSize = safeFontSize;
+            $('fontSizeSlider').value = String(safeFontSize);
+            $('fontSizeValue').textContent = safeFontSize + 'px';
             $('fontSizeSlider').oninput = e => {
                 const size = parseInt(e.target.value);
                 $('fontSizeValue').textContent = size + 'px';
@@ -739,11 +747,8 @@
             const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/terminal`);
 
             ws.onopen = () => {
-                // Send initial terminal size
-                const dims = fitAddon.proposeDimensions();
-                if (dims) {
-                    ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }));
-                }
+                // Send initial terminal size consistently (with bottom margin row adjustment)
+                fitAndSyncSize(term, fitAddon, ws);
             };
 
             ws.onmessage = e => {
@@ -803,6 +808,20 @@
                 });
             }
 
+            // Keep browser shortcuts from hijacking common terminal Ctrl+<key> bindings
+            const terminalCtrlKeys = new Set([
+                'a', 'b', 'd', 'e', 'f', 'g', 'k', 'l', 'n', 'p', 'r', 's', 't', 'u', 'w', 'y'
+            ]);
+            term.attachCustomKeyEventHandler(e => {
+                if (e.type === 'keydown' && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+                    const key = (e.key || '').toLowerCase();
+                    if (terminalCtrlKeys.has(key)) {
+                        e.preventDefault();
+                    }
+                }
+                return true;
+            });
+
             term.onData(data => {
                 // Mark this data as sent via onData
                 if (ws.readyState === WebSocket.OPEN) {
@@ -811,13 +830,16 @@
                 }
 
                 if (ws.readyState === WebSocket.OPEN) {
-                    // Handle virtual CTRL modifier with real keyboard input
-                    if (ctrlActive && data.length === 1 && data.charCodeAt(0) >= 97 && data.charCodeAt(0) <= 122) {
-                        // a-z converted to Ctrl+A - Ctrl+Z
-                        const ctrlChar = String.fromCharCode(data.charCodeAt(0) - 96);
-                        ws.send(JSON.stringify({ type: 'input', data: base64Encode(ctrlChar) }));
-                        resetModifiers();
-                        return;
+                    // Handle virtual CTRL modifier with real keyboard input (both lowercase & auto-capitalized)
+                    if (ctrlActive && data.length === 1) {
+                        const code = data.toLowerCase().charCodeAt(0);
+                        if (code >= 97 && code <= 122) {
+                            // a-z / A-Z converted to Ctrl+A - Ctrl+Z
+                            const ctrlChar = String.fromCharCode(code - 96);
+                            ws.send(JSON.stringify({ type: 'input', data: base64Encode(ctrlChar) }));
+                            resetModifiers();
+                            return;
+                        }
                     }
 
                     // Handle virtual ALT modifier with real keyboard input
@@ -838,17 +860,7 @@
             const handleResize = () => {
                 clearTimeout(resizeTimeout);
                 resizeTimeout = setTimeout(() => {
-                    fitAddon.fit();
-                    const dims = fitAddon.proposeDimensions();
-                    if (dims && dims.rows > 1) {
-                        // Reduce rows by 1 to leave space at bottom for macOS rounded corners
-                        term.resize(dims.cols, dims.rows - 1);
-                        if (ws.readyState === WebSocket.OPEN) {
-                            ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows - 1 }));
-                        }
-                    } else if (ws.readyState === WebSocket.OPEN && dims) {
-                        ws.send(JSON.stringify({ type: 'resize', cols: dims.cols, rows: dims.rows }));
-                    }
+                    fitAndSyncSize(term, fitAddon, ws);
                 }, 50);
             };
             const resizeObserver = new ResizeObserver(handleResize);
@@ -889,8 +901,8 @@
             activeSessionId = id;
             s.term.focus();
 
-            // Refit terminal when switching tabs
-            requestAnimationFrame(() => s.fitAddon.fit());
+            // Refit terminal and sync dimensions when switching tabs
+            requestAnimationFrame(() => fitAndSyncSize(s.term, s.fitAddon, s.ws));
         }
 
         function renameTab(tab, id) {

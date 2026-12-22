@@ -68,6 +68,7 @@ type WSClient struct {
 	tokenID           string
 	strictHostKey     bool
 	showHostKeyDigest bool
+	historyStore      *shell.HistoryStore
 }
 
 // TerminalWSHandler handles WebSocket connections for terminal
@@ -140,6 +141,7 @@ func (h *Handler) TerminalWSHandler(c *gin.Context) {
 		tokenID:           tokenID,
 		strictHostKey:     h.strictHostKey,
 		showHostKeyDigest: h.showHostKeyDigest,
+		historyStore:      h.historyStore,
 	}
 
 	client.handleMessages(h.sshBlacklist, c.ClientIP())
@@ -158,7 +160,7 @@ func (c *WSClient) handleMessages(sshBlacklist []string, clientIP string) {
 	}()
 
 	// Start shell session
-	sess := shell.NewSession(sshBlacklist, c.strictHostKey, c.showHostKeyDigest)
+	sess := shell.NewSessionWithHistory(sshBlacklist, c.strictHostKey, c.showHostKeyDigest, c.historyStore)
 	sess.Start()
 	c.session = sess
 
@@ -235,8 +237,12 @@ func (c *WSClient) handleInput(msg WSMessage) {
 		return
 	}
 
-	// Buffer input and detect commands (Enter key)
-	c.processInput(data)
+	// Buffer input and detect commands (Enter key), skipping password prompts
+	if c.session.IsAwaitingPassword() {
+		c.commandBuf = c.commandBuf[:0]
+	} else {
+		c.processInput(data)
+	}
 
 	if err := c.session.Write(data); err != nil {
 		log.Errorw("Failed to write to shell session", "error", err)
