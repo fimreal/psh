@@ -415,6 +415,18 @@ Token 默认 24 小时过期，重新登录即可。可在 `PSH_JWT_EXPIRE` 中�
 
 ---
 
+## 📐 规格文档（SDD）
+
+功能规格与维护约定在 [`specs/`](specs/) 目录，README 只负责面向使用者的说明：
+
+- [`specs/README.md`](specs/README.md) — SDD 约定：目录结构、spec 模板、更新流程
+- [`specs/TEMPLATE.md`](specs/TEMPLATE.md) — 新建 spec 的模板
+- [`specs/00-现状盘点与差异清单.md`](specs/00-现状盘点与差异清单.md) — 本 README 与代码实现的已知差异
+
+改动行为前先更新对应 spec，再改代码。
+
+---
+
 ## 🤝 贡献指南
 
 欢迎贡献代码、报告问题或提出建议！
