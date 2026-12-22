@@ -28,7 +28,7 @@
 ### 会话建立
 
 1. 每个 WebSocket 连接创建一个 `shell.Session`，默认 `cols=80`、`rows=24`（`internal/shell/session.go:99-118`）。
-2. 构造时读取 `$HOME/.ssh/config`，解析结果存入 `hosts` 映射（`internal/shell/session.go:113,213-282`）。
+2. 构造时读取 `$HOME/.ssh/config`，解析结果存入 `hosts` 映射（`internal/shell/session.go:116,213-282`）。
 3. 若传入非 nil 的 `HistoryStore`，用 `Snapshot()` 初始化 `cmdHistory` 并把 `historyIdx` 设为末尾（`internal/shell/session.go:112-116`）。
 4. `Start()` 打印欢迎语、命令与快捷键帮助文本与提示符（`internal/shell/session.go:190-212`）：
    - `psh - WebSSH Shell`
@@ -39,16 +39,16 @@
 
 | 输入 | 行为 | 位置 |
 |------|------|------|
-| `help` / `?` | 打印帮助；若 `~/.ssh/config` 有主机则列出 `name user@hostname:port`；打印示例；回到提示符 | `internal/shell/session.go:386-387,455-483` |
-| `exit` / `quit` / `logout` | 打印 `Goodbye!` 并关闭会话 | `internal/shell/session.go:388-390` |
-| `history` | 从 `HistoryStore` 同步后按 `  序号  命令` 逐条列出；无历史打印 `(no history)` | `internal/shell/session.go:391-392,424-453` |
+| `help` / `?` | 打印帮助；若 `~/.ssh/config` 有主机则列出 `name user@hostname:port`；打印示例；回到提示符 | `internal/shell/session.go:393-394,455-483` |
+| `exit` / `quit` / `logout` | 打印 `Goodbye!` 并关闭会话 | `internal/shell/session.go:395-397` |
+| `history` | 从 `HistoryStore` 同步后按 `  序号  命令` 逐条列出；无历史打印 `(no history)` | `internal/shell/session.go:398-399,424-453` |
 | `history -c` / `history --clear` | 清空 `HistoryStore`（含磁盘文件）与内存历史，打印 `History cleared.` | `internal/shell/session.go:424-438` |
-| `ssh …` | 解析参数并发起连接 | `internal/shell/session.go:393-405` |
-| `clear` | 发送 `\x1b[2J\x1b[H` 清屏并回到提示符 | `internal/shell/session.go:406-409` |
-| 空行 | 只打印提示符 | `internal/shell/session.go:1143-1148` |
-| 其他 | 打印 `Unknown command: <首词>` 与 `Type 'help' for available commands`，回到提示符 | `internal/shell/session.go:410-412` |
+| `ssh …` | 解析参数并发起连接 | `internal/shell/session.go:400-414` |
+| `clear` | 发送 `\x1b[2J\x1b[H` 清屏并回到提示符 | `internal/shell/session.go:415-417` |
+| 空行 | 只打印提示符 | `internal/shell/editor.go:1141-1146` |
+| 其他 | 打印 `Unknown command: <首词>` 与 `Type 'help' for available commands`，回到提示符 | `internal/shell/session.go:418-421` |
 
-命令按空白切分，只看第一个词；参数不进入本地命令分支（`internal/shell/session.go:385-423`）。
+命令用 `strings.Fields` 按空白切分，第一个词决定分支；`history` 和 `ssh` 使用剩余参数，其余内置命令忽略参数（`internal/shell/session.go:385-422`）。
 
 ### 行编辑（未登录阶段）
 
@@ -105,12 +105,12 @@
 - `ssh -p port host`
 - `ssh -pport host`
 
-`-p` 的端口解析失败时回落为 0（表示未指定）。不以 `-` 开头的最后一个参数作为目标。缺少目标时打印用法并回到提示符（`internal/shell/session.go:393-401`）。
+`-p` 的端口解析失败时回落为 0（表示未指定）。不以 `-` 开头的最后一个参数作为目标。缺少目标时打印用法并回到提示符（`internal/shell/session.go:400-410`）。
 
 ### 目标解析
 
-1. 目标命中 `~/.ssh/config` 中的 `Host` 名：使用配置里的 `User`、`Hostname`、`Port`、`IdentityFile`；显式 `-p` 覆盖配置端口（`internal/shell/session.go:531-540`）。
-2. 否则按 `user@host[:port]` 解析；未给用户时默认 `root`；未给端口时默认 `22`；显式 `-p` 覆盖（`internal/shell/session.go:541-564`）。
+1. 目标命中 `~/.ssh/config` 中的 `Host` 名：使用配置里的 `User`、`Hostname`、`Port`、`IdentityFile`；显式 `-p` 覆盖配置端口（`internal/shell/session.go:519-534`）。
+2. 否则按 `user@host[:port]` 解析；未给用户时默认 `root`；未给端口时默认 `22`；显式 `-p` 覆盖（`internal/shell/session.go:535-558`）。
 3. `~/.ssh/config` 只识别 `Host`、`HostName`、`User`、`Port`、`IdentityFile` 五个关键字，关键字大小写不敏感；不支持 `Match`、`Include`、通配 `Host` 模式、多值列表（`internal/shell/session.go:240-278`）。
 4. 解析到的主机按 `Host` 行的第一个词作为键存入映射，同名后者覆盖前者（`internal/shell/session.go:244-250,278-280`）。
 
@@ -126,41 +126,41 @@
 1. 密钥候选顺序：配置里的 `IdentityFile`（若有），然后 `$HOME/.ssh/id_ed25519`、`id_rsa`、`id_ecdsa`（`internal/shell/session.go:573-581`）。
 2. 逐个读文件并 `ssh.ParsePrivateKey`；解析失败（含带口令的私钥）跳过该文件（`internal/shell/session.go:583-590`）。
 3. 有可用密钥时先尝试公钥认证（`internal/shell/session.go:599-603`）；无可用密钥时直接进入密码输入（`internal/shell/session.go:605`）。
-4. 公钥认证失败且错误信息含 `unable to authenticate` 时，回退到密码输入（`internal/shell/session.go:672-676,690-694`）。
+4. 公钥认证失败且错误信息含 `unable to authenticate` 时，回退到密码输入（`internal/shell/session.go:671-675,693-697`）。
 5. 密码认证只尝试一次，失败后直接报错回到提示符，不再回退（`internal/shell/session.go:617-631,633-755`）。
 
 ### 密码输入阶段
 
 1. 打印 `Password: `，进入 `awaitingPassword` 状态（`internal/shell/session.go:608-615`）。
-2. 该状态下输入不回显；`Enter` 提交密码并输出 `\r\n`，`Ctrl+C`/`Ctrl+D` 取消并回到提示符，`Backspace` 删除一个 rune，`Ctrl+U` 清空密码缓冲（`internal/shell/session.go:311-351`）。
-3. 提交时清空 `savedLine` 防止密码进入历史恢复路径，并在 goroutine 中发起连接（`internal/shell/session.go:315-325`）。
+2. 该状态下输入不回显；`Enter` 提交密码并输出 `\r\n`，`Ctrl+C`/`Ctrl+D` 取消并回到提示符，`Backspace` 删除一个 rune，`Ctrl+U` 清空密码缓冲（`internal/shell/session.go:318-354`）。
+3. 提交时清空 `savedLine` 防止密码进入历史恢复路径，并在 goroutine 中发起连接（`internal/shell/session.go:322-331`）。
 4. WebSocket 层在 `IsAwaitingPassword()` 为真时清空 `commandBuf`、跳过审计命令采集（`internal/server/websocket.go:240-246`）。
 
 ### 连接建立
 
-1. 使用 `net.Dialer.DialContext`，整体 10 秒超时（`internal/shell/session.go:633-655`）。
-2. 连接中收到 `Ctrl+C`（`0x03`）时取消连接，打印 `Connection cancelled.` 并回到提示符（`internal/shell/session.go:299-309,655-659`）。
-3. 握手失败打印 `SSH handshake failed: <err>`；会话创建失败打印 `Session error: <err>`；PTY 请求失败打印 `PTY request failed: <err>`；启动 Shell 失败打印 `Shell start failed: <err>`；每种失败都回到提示符（`internal/shell/session.go:692-740`）。
-4. PTY 请求：`xterm-256color`，参数顺序为 `(rows, cols)`，终端模式为空（`internal/shell/session.go:724-736`）。
-5. 成功后打印 `Connected!`，触发 `OnSSHConnect` 回调（前端据此收到 `connected` 消息），启动输出读取 goroutine（`internal/shell/session.go:741-748`）。
-6. 建立 SSH 后，用户输入整段透传到远端 stdin，本地行编辑不再介入（`internal/shell/session.go:293-298`）。
+1. TCP 拨号使用 `net.Dialer.DialContext`；拨号和 SSH 握手共用 10 秒超时，握手期间上下文取消会关闭 TCP 连接（`internal/shell/session.go:633-641,662-686`）。
+2. 连接中收到 `Ctrl+C`（`0x03`）时取消连接，打印 `Connection cancelled.` 并回到提示符（`internal/shell/session.go:304-315,560-564,664-670,687-692`）。
+3. 握手失败打印 `SSH handshake failed: <err>`；会话创建失败打印 `Session error: <err>`；PTY 请求失败打印 `PTY request failed: <err>`；启动 Shell 失败打印 `Shell start failed: <err>`；每种失败都回到提示符（`internal/shell/session.go:698-737`）。
+4. PTY 请求：`xterm-256color`，参数顺序为 `(rows, cols)`，终端模式为空（`internal/shell/session.go:718-730`）。
+5. 成功后打印 `Connected!`，触发 `OnSSHConnect` 回调（前端据此收到 `connected` 消息），启动输出读取 goroutine（`internal/shell/session.go:744-755`）。
+6. 建立 SSH 后，用户输入整段透传到远端 stdin，本地行编辑不再介入（`internal/shell/session.go:294-302`）。
 
 ### 主机密钥校验
 
-1. 读取 `$HOME/.ssh/known_hosts`（`internal/shell/session.go:802-804`）。
+1. 定位并读取 `$HOME/.ssh/known_hosts`（`internal/shell/session.go:802-804,823-831`）。
 2. `--show-host-key` 为真时先打印 `Host key: <type> <SHA256 指纹>`（`internal/shell/session.go:806-811`）。
 3. 文件不存在、读不到、或未找到该主机条目时：
    - `--strict-host-key=true`：报错并拒绝连接；
-   - 否则自动接受并追加到 `known_hosts`（`internal/shell/session.go:813-834,864-875`）。
-4. 条目存在且公钥一致：放行（`internal/shell/session.go:839-852`）。
-5. 条目存在但公钥不一致：打印红色 `WARNING: HOST KEY MISMATCH!` 与 MITM 提示，拒绝连接（`internal/shell/session.go:853-860`）。
-6. 追加格式为 `<hostname> <keytype> <base64>`，文件权限 `0600`，目录 `0700`（`internal/shell/session.go:869-888`）。主机名按回调传入的 `hostname` 原样写入，不做哈希，也不带端口。
+   - 否则自动接受并追加到 `known_hosts`（`internal/shell/session.go:813-831,856-866`）。
+4. 条目存在且公钥一致：放行（`internal/shell/session.go:833-848`）。
+5. 条目存在但公钥不一致：打印红色 `WARNING: HOST KEY MISMATCH!` 与 MITM 提示，拒绝连接（`internal/shell/session.go:849-855`）。
+6. 追加格式为 `<hostname> <keytype> <base64>`，文件权限 `0600`，目录 `0700`（`internal/shell/session.go:869-888`）。按回调传入的 `hostname` 原样写入，不做哈希或端口规范化。此处回调地址为 `host:port`（`internal/shell/session.go:653-655,659-660,685`）。
 
 ### 远端会话与断开
 
-1. 输出读取 goroutine 循环读取远端 stdout 并推入输出通道（`internal/shell/session.go:757-781`）。
-2. 读取出错时断开 SSH，打印 `SSH session closed.` 并回到本地提示符（`internal/shell/session.go:771-776`）。
-3. 远端 stderr 未接入管道，因此远端错误输出不会出现在终端（`internal/shell/session.go:715-716`）。
+1. 输出读取 goroutine 循环读取远端 stdout 并推入输出通道（`internal/shell/session.go:757-782`）。
+2. 读取出错时断开 SSH，打印 `SSH session closed.` 并回到本地提示符（`internal/shell/session.go:774-780`）。
+3. 远端 stderr 未接入管道，因此远端错误输出不会出现在终端（`internal/shell/session.go:714-715`）。
 4. `Resize` 更新本地 `cols`/`rows`；已建立 SSH 时调用 `WindowChange(rows, cols)`（`internal/shell/session.go:925-967`）。
 5. `Close()` 通过 `sync.Once` 幂等关闭 `done` 通道、取消进行中的连接并断开 SSH（`internal/shell/session.go:132-137,969-980`）。
 
@@ -193,7 +193,7 @@
 | `IsAwaitingPassword() bool` | 当前是否处于密码输入态 |
 | `OnSSHConnect func(host string)` | SSH 连接成功回调 |
 
-输出通道容量 256（`internal/shell/session.go:107`）。
+输出通道容量 256（`internal/shell/session.go:101`）。
 
 ## 验收标准
 
