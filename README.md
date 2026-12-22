@@ -93,6 +93,8 @@ docker-compose up -d
 | `PSH_SSH_BLACKLIST` | | `127.0.0.0/8` | SSH 黑名单（CIDR 格式，逗号分隔） |
 | `PSH_ALLOWED_ORIGINS` | | `*` | CORS 允许的域名（逗号分隔，默认允许所有） |
 | `PSH_MAX_WS_CONNS` | | `10` | 每分钟每 IP 最大 WebSocket 连接数 |
+| `PSH_HISTORY_FILE` | | `<cache>/psh/history.json` | 本地伪终端历史缓存路径（留空禁用磁盘持久化） |
+| `PSH_HISTORY_MAX` | | `500` | 本地伪终端历史最大保留条数 |
 
 ### SSH 配置示例
 
