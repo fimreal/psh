@@ -1,7 +1,7 @@
 # HTTP 路由与安全响应头
 
 - 状态：基线
-- 最后核对：`1a88ef4`
+- 最后核对：`d3bf9f8`
 
 ## 需求
 
@@ -26,7 +26,7 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 
 ### 路由表
 
-注册顺序与中间件（`internal/server/server.go:69-109`）：
+注册顺序与中间件（`internal/server/server.go:74-114`）：
 
 | 方法 | 路径 | 鉴权 | 限流 | 处理 |
 |------|------|:----:|:----:|------|
@@ -37,14 +37,14 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 | `GET` | `/static/*path` | 无 | 无 | 嵌入式静态资源 |
 | `GET` | `/ws/terminal` | 非 dev 模式需要 | 每 IP 并发 `MaxWSConnsPerMin` | WebSocket 终端 |
 
-1. 全局中间件顺序：`gin.Recovery()` → `SecurityMiddleware()` → `CORSMiddleware(origins)`（`internal/server/server.go:70-81`）。
-2. dev 模式下 `/ws/terminal` 不挂鉴权中间件，只打印警告（`internal/server/server.go:104-108`）。
+1. 全局中间件顺序：`gin.Recovery()` → `SecurityMiddleware()` → `CORSMiddleware(origins)`（`internal/server/server.go:75-90`）。
+2. dev 模式下 `/ws/terminal` 不挂鉴权中间件，只打印警告（`internal/server/server.go:109-113`）。
 3. 未列出的路径由 gin 返回 `404`。
 4. **不存在** `GET /api/hosts` 路由；`static/app.js` 依赖它（见 `00-现状盘点与差异清单.md` 差异 #14、#15）。
 
 ### Gin 运行模式
 
-非 `--debug` 时设为 `ReleaseMode`（`internal/server/server.go:64-67`）。
+非 `--debug` 时设为 `ReleaseMode`（`internal/server/server.go:71-74`）。
 
 ### 安全响应头
 
@@ -64,22 +64,22 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
    - `font-src 'self' data:`、`img-src 'self' data:`
    - `object-src 'none'`、`base-uri 'self'`、`form-action 'self'`
 4. 请求走 TLS 时追加 `Strict-Transport-Security: max-age=31536000; includeSubDomains`（`internal/server/middleware.go:51-53`）。
-5. nonce 每请求生成，页面内联脚本通过模板变量 `{{.nonce}}` 注入（`static/index.html:342`、`internal/server/handlers.go:44-54`）。
+5. nonce 每请求生成，页面内联脚本通过模板变量 `{{.nonce}}` 注入（`static/index.html:342`、`internal/server/handlers.go:45-55`）。
 
 ### CORS
 
-1. 允许来源来自 `--allowed-origins`；为空时按 `["*"]` 处理（`internal/server/server.go:76-81`）。
+1. 允许来源来自 `--allowed-origins`；为空时按 `["*"]` 处理（`internal/server/server.go:81-89`）。
 2. 请求无 `Origin` 头时直接放行（`internal/server/middleware.go:64-68`）。
 3. 允许列表含 `*` 时响应 `Access-Control-Allow-Origin: *`，**不**带 `Access-Control-Allow-Credentials`（`internal/server/middleware.go:74-79`）。
 4. 命中具体来源时回显该 `Origin` 并带 `Access-Control-Allow-Credentials: true`（`internal/server/middleware.go:76-79`）。
 5. 允许时统一附加 `Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization`、`Access-Control-Max-Age: 86400`（`internal/server/middleware.go:80-82`）。
 6. `OPTIONS` 预检请求直接返回 `204` 并中止后续处理（`internal/server/middleware.go:86-89`）。
-7. 同一份允许列表也用于 WebSocket 的 Origin 校验（`internal/server/server.go:83-84`、`internal/server/websocket.go:25-42`）。
+7. 同一份允许列表也用于 WebSocket 的 Origin 校验（`internal/server/server.go:91-92`、`internal/server/websocket.go:25-42`）。
 
 ### 静态资源
 
 1. 资源在编译期嵌入二进制：`//go:embed index.html app.js xterm/*`（`static/embed.go:5`）。
-2. `StaticHandler` 处理流程（`internal/server/handlers.go:57-126`）：
+2. `StaticHandler` 处理流程（`internal/server/handlers.go:58-127`）：
    - 去掉前导 `/`；
    - 路径含 `..` 或 `\` 时返回 `400`；
    - 去掉 `./`；路径为空返回 `400`；
@@ -117,9 +117,9 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 
 ## 源码与文档位置
 
-- `internal/server/server.go:63-116` — Gin 初始化、中间件、路由、模板
+- `internal/server/server.go:70-121` — Gin 初始化、中间件、路由、模板
 - `internal/server/middleware.go:14-118` — nonce、安全头、CORS、鉴权中间件
-- `internal/server/handlers.go:43-126` — 首页与静态资源处理
+- `internal/server/handlers.go:44-127` — 首页与静态资源处理
 - `static/embed.go:1-6` — 资源嵌入
 - `static/index.html:342` — 模板 nonce 使用
 - `README.md:180-199` — CORS 文档
