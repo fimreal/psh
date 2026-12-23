@@ -1,7 +1,7 @@
 # 终端会话与 WebSocket 协议
 
-- 状态：部分实现
-- 最后核对：`d3bf9f8`
+- 状态：已核对（QEST-257）
+- 最后核对：QEST-257 工作区变更
 
 ## 需求
 
@@ -63,7 +63,7 @@
 3. 会话处于 SSH 密码输入态（`IsAwaitingPassword()`）时清空 `commandBuf` 并跳过 `processInput`，避免密码进入审计日志（`internal/server/websocket.go:240-246`、`internal/shell/session.go:139-143`）。
 4. `resize` 的 `cols` 或 `rows` 为 0 时分别回落到 `80`、`24`（`internal/server/websocket.go:295-302`）。
 5. `resize` 在会话尚未建立 SSH 时更新本地尺寸并重排本地编辑行，不报错（`internal/shell/session.go:925-967`）。
-6. 客户端发送的 `{"type":"connect",...}`（`static/app.js:318-324`）服务端不识别，直接忽略；实际页面不发送该消息。
+6. `connect` 不是协议消息；SSH 连接从终端通过 `ssh` 命令发起。
 
 ### 服务端 → 客户端
 
@@ -87,8 +87,7 @@
 
 ### 资源释放
 
-1. WebSocket 并发槽位在消息循环的 `defer` 中释放（`internal/server/websocket.go:155-159`）。
-2. 鉴权失败、会话数超限、升级失败这三条路径都在进入消息循环之前返回，**槽位不会释放**（`internal/server/websocket.go:88-115`）。持续失败的客户端会逐步占满该 IP 的并发额度。
+WebSocket 并发限制中间件按 IP 申请槽位，且仅在申请成功时注册一次 `defer`。处理器退出即释放，无论是鉴权失败、会话数超限、升级失败，还是正常关闭。申请失败的请求不会释放别的请求所占的槽位。
 
 ## 接口与数据结构
 
@@ -119,15 +118,14 @@
 
 ## 任务清单
 
-- [ ] 修掉「鉴权失败/升级失败不释放 WebSocket 槽位」的泄漏（`internal/server/websocket.go:88-115`）
-- [ ] 决定 `error` 消息类型：补发送方，或从 `WSResponse` 与前端分支中删除
-- [ ] README 的 WebSocket 协议章节补 `connected` 消息与 `?token=` 鉴权方式
-- [ ] 让前端在建立连接时带上 `?host=`，使审计日志能记录主机名
-- [ ] 明确会话 `exit` 后 WebSocket 的关闭策略（服务端主动关闭，或前端收到信号后关闭）
+- [x] 将槽位释放移至中间件，覆盖所有退出路径
+- [x] README 补全 `connected`、Cookie/query token 与 Bearer 两层鉴权说明
+- [x] 审计主机名当前为空；不改变前端连接方式
+- [x] 记录 `error` 消息与 exit 关闭策略为现状/未实现事项，不扩展协议
 
 ## 已知缺口
 
-- 服务端不发送 `error` 消息，README 描述的该消息类型与实现不符。
+- 服务端不发送 `error` 消息；该字段与前端分支保留，但不属于现行协议。
 - 审计用的 `host` 依赖前端传 `?host=`，当前页面不传，审计日志里主机名为空。
 - 消息循环退出后的清理是串行的；`session.Close()` 之后输出 goroutine 已返回，不存在并发写冲突，但 `pingLoop` 与 `sendMessage` 共享 `mu`，写超时到期后连接可能处于半开状态。
 - 输出按 4096 字节分块，不保证按 UTF-8 字符边界切分，前端需能处理跨块字符（当前前端用 `decodeURIComponent(escape(atob(...)))`，跨块多字节字符会抛异常并退化为整帧原样写出，见 `static/index.html:756-770`）。

@@ -17,8 +17,8 @@ import (
 	"github.com/fimreal/psh/internal/auth"
 	"github.com/fimreal/psh/internal/config"
 	"github.com/fimreal/psh/internal/shell"
-	"github.com/fimreal/psh/static"
 	tlspkg "github.com/fimreal/psh/pkg/tls"
+	"github.com/fimreal/psh/static"
 	"github.com/gin-gonic/gin"
 )
 

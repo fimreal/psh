@@ -137,7 +137,6 @@ func (t *WSConnTracker) Release(ip string) {
 	}
 }
 
-// wsConnTracker is the global WebSocket connection tracker
 var wsConnTracker *WSConnTracker
 
 // InitWSConnTracker initializes the global WebSocket connection tracker
@@ -152,25 +151,22 @@ func GetWSConnTracker() *WSConnTracker {
 
 // WSRateLimitMiddleware returns a middleware that limits concurrent WebSocket connections per IP
 func WSRateLimitMiddleware(limit int) gin.HandlerFunc {
-	// Initialize the global tracker if not already done
-	if wsConnTracker == nil {
+	tracker := GetWSConnTracker()
+	if tracker == nil {
 		InitWSConnTracker(limit)
+		tracker = GetWSConnTracker()
 	}
 
 	return func(c *gin.Context) {
 		ip := c.ClientIP()
-
-		if !wsConnTracker.Acquire(ip) {
+		if !tracker.Acquire(ip) {
 			c.JSON(http.StatusTooManyRequests, gin.H{
 				"error": "Maximum concurrent WebSocket connections reached",
 			})
 			c.Abort()
 			return
 		}
-
-		// Store IP in context so websocket handler can release it
-		c.Set("ws-client-ip", ip)
-
+		defer tracker.Release(ip)
 		c.Next()
 	}
 }

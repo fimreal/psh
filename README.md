@@ -1,7 +1,6 @@
 # psh - WebSSH Proxy
 
 [![Build Status](https://git.epurs.com/gitops/psh/actions/workflows/build.yml/badge.svg?branch=main)](https://git.epurs.com/gitops/psh/actions)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Docker](https://img.shields.io/docker/v/epurs/psh/latest?label=docker)](https://hub.docker.com/r/epurs/psh)
 
 > 🚀 浏览器 SSH 跳板机 - 在受限网络中通过 Web 安全连接 SSH 服务器
@@ -11,7 +10,7 @@
 ## ✨ 功能特性
 
 - 🔐 **安全访问** - JWT 认证 + TLS/HTTPS 加密，自动生成自签名证书
-- 📑 **多标签终端** - 支持同时打开多个 SSH 会话，快捷键切换
+- 📑 **多标签终端** - 支持同时打开多个 SSH 会话
 - ⚙️ **SSH 配置集成** - 自动读取 `~/.ssh/config`，支持标准 SSH 配置和密钥
 - 📊 **审计日志** - JSONL 格式记录所有会话，满足合规要求
 - 🐳 **多架构支持** - 原生支持 Linux/macOS 的 AMD64/ARM64，Docker 多架构镜像
@@ -21,6 +20,8 @@
 ---
 
 ## 📦 快速开始
+
+Release 下载包为 `psh-<os>-<arch>.tar.gz`，解压后使用二进制。JWT 默认有效期为 14400 秒（4 小时）。
 
 ### 使用 Docker（最简单）
 
@@ -42,7 +43,8 @@ docker run -d \
 
 ```bash
 # Linux/macOS 示例
-wget https://git.epurs.com/gitops/psh/releases/latest/download/psh-linux-amd64
+wget https://git.epurs.com/gitops/psh/releases/latest/download/psh-linux-amd64.tar.gz
+tar -xzf psh-linux-amd64.tar.gz
 chmod +x psh-linux-amd64
 sudo mv psh-linux-amd64 /usr/local/bin/psh
 PSH_PASSWORD=your-password psh
@@ -83,16 +85,12 @@ docker-compose up -d
 | `PSH_HOST` | | `0.0.0.0` | 监听地址 |
 | `PSH_PORT` | | `8443` | HTTPS 端口（dev 模式默认 8080） |
 | `PSH_JWT_SECRET` | | 自动生成 | JWT 签名密钥（生产环境建议设置） |
-| `PSH_JWT_EXPIRE` | | `86400` | Token 过期时间（秒） |
-| `PSH_SSH_CONFIG` | | `/root/.ssh/config` | SSH 配置文件路径 |
+| `PSH_JWT_EXPIRE` | | `14400` | Token 过期时间（秒） |
 | `PSH_AUDIT_LOG` | | `-` | 审计日志路径（`-` 为 stdout，空则禁用） |
 | `PSH_AUDIT_LEVEL` | | `command` | 审计级别：off, connection, command, command-full |
 | `PSH_TLS_CERT` | | - | TLS 证书路径 |
 | `PSH_TLS_KEY` | | - | TLS 私钥路径 |
 | `PSH_AUTO_CERTS` | | `true` | 自动生成自签名证书 |
-| `PSH_SSH_BLACKLIST` | | `127.0.0.0/8` | SSH 黑名单（CIDR 格式，逗号分隔） |
-| `PSH_ALLOWED_ORIGINS` | | `*` | CORS 允许的域名（逗号分隔，默认允许所有） |
-| `PSH_MAX_WS_CONNS` | | `10` | 每分钟每 IP 最大 WebSocket 连接数 |
 | `PSH_HISTORY_FILE` | | `<cache>/psh/history.json` | 本地伪终端历史缓存路径（留空禁用磁盘持久化） |
 | `PSH_HISTORY_MAX` | | `500` | 本地伪终端历史最大保留条数 |
 
@@ -156,18 +154,9 @@ docker run -d \
   -p 8443:8443 \
   -v ~/.ssh:/root/.ssh:ro \
   -e PSH_PASSWORD=your-password \
-  -e PSH_SSH_BLACKLIST="127.0.0.0/8,10.0.0.0/8,192.168.0.0/16" \
   epurs/psh:latest
 
-# 禁用黑名单（允许 SSH 到任何地址，不推荐）
-docker run -d \
-  --name psh \
-  -p 8443:8443 \
-  -v ~/.ssh:/root/.ssh:ro \
-  -e PSH_PASSWORD=your-password \
-  -e PSH_SSH_BLACKLIST="" \
-  epurs/psh:latest
-```
+普通模式下不能通过空值禁用默认回环黑名单；仅 dev 模式的显式空值会移除该黑名单。
 
 或使用命令行参数：
 
@@ -175,24 +164,13 @@ docker run -d \
 # 自定义黑名单
 psh --ssh-blacklist "127.0.0.0/8,10.0.0.0/8"
 
-# 禁用黑名单
+# 普通模式空值恢复 127.0.0.0/8 默认策略
 psh --ssh-blacklist ""
 ```
 
 ### CORS 配置
 
-默认允许所有域名跨域访问。如果前端部署在独立域名，可以配置允许的域名：
-
-```bash
-# 允许特定域名
-docker run -d \
-  --name psh \
-  -p 8443:8443 \
-  -v ~/.ssh:/root/.ssh:ro \
-  -e PSH_PASSWORD=your-password \
-  -e PSH_ALLOWED_ORIGINS="https://shell.example.com,https://terminal.example.com" \
-  epurs/psh:latest
-```
+当前版本不提供 `PSH_ALLOWED_ORIGINS` 环境变量；默认允许跨域请求。
 
 或使用命令行参数：
 
@@ -227,8 +205,8 @@ PSH_AUDIT_LOG= psh
 日志格式：JSONL（每行一个 JSON 对象）
 
 ```json
-{"timestamp":"2024-01-15T10:30:00Z","type":"connection","session_id":"abc123","host":"web-server","user":"admin"}
-{"timestamp":"2024-01-15T10:30:05Z","type":"command","session_id":"abc123","host":"web-server","command":"ls -la"}
+{"timestamp":"2024-01-15T10:30:00Z","type":"connection","session_id":"abc123"}
+{"timestamp":"2024-01-15T10:30:05Z","type":"command","session_id":"abc123","command":"ls"}
 {"timestamp":"2024-01-15T10:30:10Z","type":"command","session_id":"abc123","host":"web-server","command":"cat /etc/passwd"}
 {"timestamp":"2024-01-15T10:35:00Z","type":"disconnection","session_id":"abc123","host":"web-server"}
 ```
@@ -301,7 +279,7 @@ Content-Type: application/json
 响应：
 ```json
 {
-  "expires_in": 86400
+  "expires_in": 14400
 }
 ```
 
@@ -311,7 +289,7 @@ Token 会通过 `Set-Cookie` 返回（HttpOnly Cookie）。
 
 连接端点：`wss://your-host/ws/terminal`
 
-认证通过 Cookie 中的 `psh_token` 完成。
+非 dev 模式需先通過 Cookie 或 `Authorization: Bearer <token>` 中间件，处理器还需 Cookie 或 `?token=`；仅 query token 或仅 Bearer 不足。dev 模式不需 token。
 
 **客户端 → 服务器**
 
@@ -339,10 +317,11 @@ Token 会通过 `Set-Cookie` 返回（HttpOnly Cookie）。
   "data": "dG90YWwgMTIzNDUK"
 }
 
-// 错误消息
+// SSH 连接成功
 {
-  "type": "error",
-  "message": "Connection refused"
+  "type": "connected",
+  "session_id": "<uuid>",
+  "host": "<host>"
 }
 ```
 
@@ -380,7 +359,7 @@ Token 会通过 `Set-Cookie` 返回（HttpOnly Cookie）。
 
 ### JWT Token 过期
 
-Token 默认 24 小时过期，重新登录即可。可在 `PSH_JWT_EXPIRE` 中调整过期时间。
+Token 默认 4 小时（14400 秒）过期，重新登录即可。可在 `PSH_JWT_EXPIRE` 中调整过期时间。
 
 ---
 
@@ -405,7 +384,7 @@ Token 默认 24 小时过期，重新登录即可。可在 `PSH_JWT_EXPIRE` 中�
 4. **定期检查审计日志**
    ```bash
    # 监控失败的连接尝试
-   cat /var/log/psh/audit.jsonl | jq 'select(.type == "error")'
+   cat /var/log/psh/audit.jsonl | jq 'select(.type == "error")' # 当前版本暂无 error 事件调用方
    ```
 
 5. **限制 SSH 密钥权限**
@@ -443,7 +422,7 @@ Token 默认 24 小时过期，重新登录即可。可在 `PSH_JWT_EXPIRE` 中�
 
 ## 📄 许可证
 
-本项目采用 [MIT 许可证](LICENSE)。
+许可证由项目维护者另行声明。
 
 ---
 

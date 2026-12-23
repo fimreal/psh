@@ -30,7 +30,7 @@ type Config struct {
 	LoginLockoutMins int // Lockout duration in minutes (default: 15)
 	MaxSessions      int // Max concurrent sessions per user (default: 10)
 	MaxRequestPerMin int // Max requests per minute per IP (default: 100)
-	MaxWSConnsPerMin int // Max WebSocket connections per minute per IP (default: 10)
+	MaxWSConnsPerMin int // Max concurrent WebSocket connections per IP (default: 10)
 
 	// SSH security settings
 	SSHBlacklist      []string // CIDR ranges blocked from SSH (default: 127.0.0.0/8)
@@ -140,7 +140,7 @@ func Load(run RunFunc) error {
 			if cfg.MaxWSConnsPerMin == 0 {
 				cfg.MaxWSConnsPerMin = 10
 			}
-			// Default SSH blacklist: block localhost (disabled in dev mode)
+			// An empty list falls back to the default outside dev mode.
 			if len(cfg.SSHBlacklist) == 0 && !cfg.DevMode {
 				cfg.SSHBlacklist = []string{"127.0.0.0/8"}
 			}
@@ -176,17 +176,17 @@ func Load(run RunFunc) error {
 	flags.StringVar(&cfg.PasswordFile, "password-file", "", "Path to file containing passwords (one per line)")
 	flags.StringSliceVarP(&cfg.Passwords, "password", "P", nil, "Password(s) for auth (WARNING: visible in ps, prefer --password-file or PSH_PASSWORD)")
 	flags.BoolVar(&cfg.Debug, "debug", false, "Enable debug logging")
-	flags.BoolVar(&cfg.DevMode, "dev", false, "Development mode: disable TLS, password auth, and SSH blacklist")
+	flags.BoolVar(&cfg.DevMode, "dev", false, "Development mode: disable TLS and password auth")
 
 	// Security flags
 	flags.IntVar(&cfg.MaxLoginAttempts, "max-login-attempts", 5, "Max failed login attempts before lockout")
 	flags.IntVar(&cfg.LoginLockoutMins, "login-lockout-mins", 15, "Lockout duration in minutes")
 	flags.IntVar(&cfg.MaxSessions, "max-sessions", 10, "Max concurrent sessions")
 	flags.IntVar(&cfg.MaxRequestPerMin, "max-requests", 100, "Max requests per minute per IP")
-	flags.IntVar(&cfg.MaxWSConnsPerMin, "max-ws-conns", 10, "Max WebSocket connections per minute per IP")
+	flags.IntVar(&cfg.MaxWSConnsPerMin, "max-ws-conns", 10, "Max concurrent WebSocket connections per IP")
 
 	// SSH security flags
-	flags.StringSliceVar(&cfg.SSHBlacklist, "ssh-blacklist", []string{"127.0.0.0/8"}, "CIDR ranges blocked from SSH (default: 127.0.0.0/8, use empty string to disable)")
+	flags.StringSliceVar(&cfg.SSHBlacklist, "ssh-blacklist", []string{"127.0.0.0/8"}, "CIDR ranges blocked from SSH (default: 127.0.0.0/8; empty restores default outside dev mode)")
 	flags.BoolVar(&cfg.StrictHostKey, "strict-host-key", false, "Reject unknown SSH host keys instead of auto-accepting")
 	flags.BoolVar(&cfg.ShowHostKeyDigest, "show-host-key", true, "Show host key fingerprint when connecting")
 

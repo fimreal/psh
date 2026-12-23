@@ -144,20 +144,13 @@ func (h *Handler) TerminalWSHandler(c *gin.Context) {
 		historyStore:      h.historyStore,
 	}
 
-	client.handleMessages(h.sshBlacklist, c.ClientIP())
+	client.handleMessages(h.sshBlacklist)
 }
 
-func (c *WSClient) handleMessages(sshBlacklist []string, clientIP string) {
+func (c *WSClient) handleMessages(sshBlacklist []string) {
 	// Register session
 	c.sessionManager.AddSession(c.tokenID)
 	log.Debugw("Session added", "token", c.tokenID, "count", c.sessionManager.GetSessionCount(c.tokenID))
-
-	// Ensure WebSocket connection slot is released on exit
-	defer func() {
-		if tracker := GetWSConnTracker(); tracker != nil && clientIP != "" {
-			tracker.Release(clientIP)
-		}
-	}()
 
 	// Start shell session
 	sess := shell.NewSessionWithHistory(sshBlacklist, c.strictHostKey, c.showHostKeyDigest, c.historyStore)
