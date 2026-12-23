@@ -1,7 +1,7 @@
 # HTTP 路由与安全响应头
 
-- 状态：基线
-- 最后核对：`d3bf9f8`
+- 状态：已核对（QEST-257）
+- 最后核对：QEST-257 工作区变更
 
 ## 需求
 
@@ -35,7 +35,7 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 | `POST` | `/api/auth/login` | 无 | 每 IP 每分钟 `MaxRequestPerMin` | 登录 |
 | `POST` | `/api/auth/logout` | 无 | 无 | 登出 |
 | `GET` | `/static/*path` | 无 | 无 | 嵌入式静态资源 |
-| `GET` | `/ws/terminal` | 非 dev 模式需要 | 每 IP 并发 `MaxWSConnsPerMin` | WebSocket 终端 |
+| `GET` | `/ws/terminal` | 非 dev 模式需要 | 每 IP 并发 `MaxWSConns` | WebSocket 终端 |
 
 1. 全局中间件顺序：`gin.Recovery()` → `SecurityMiddleware()` → `CORSMiddleware(origins)`（`internal/server/server.go:75-90`）。
 2. dev 模式下 `/ws/terminal` 不挂鉴权中间件，只打印警告（`internal/server/server.go:109-113`）。
@@ -78,7 +78,7 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 
 ### 静态资源
 
-1. 资源在编译期嵌入二进制：`//go:embed index.html app.js xterm/*`（`static/embed.go:5`）。
+1. 资源在编译期嵌入二进制：`//go:embed index.html xterm/*`（`static/embed.go:5`）。
 2. `StaticHandler` 处理流程（`internal/server/handlers.go:58-127`）：
    - 去掉前导 `/`；
    - 路径含 `..` 或 `\` 时返回 `400`；
@@ -109,7 +109,6 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 
 ## 已知缺口
 
-- `static/app.js` 被嵌入但无页面引用；它依赖不存在的 `/api/hosts`。
 - `StaticHandler` 的路径过滤是字符串级的（`..`、`\`、`./`），未做规范化；嵌入 FS 本身不含 `..` 路径，实际风险有限。
 - 允许来源为 `*` 时不带 `Access-Control-Allow-Credentials`，而登录依赖 Cookie；跨域部署需要显式配置 `--allowed-origins` 才能带凭据。
 - 安全头由代码硬编码，无配置项。
