@@ -1,6 +1,8 @@
 # psh - WebSSH Proxy
 
 [![Build Status](https://git.epurs.com/gitops/psh/actions/workflows/build.yml/badge.svg?branch=main)](https://git.epurs.com/gitops/psh/actions)
+
+> Gitea Actions 不会因推送 tag 或 PR 自动运行，仅支持手动/API dispatch；默认自动构建入口为 GitHub `fimreal/psh` 的 Actions。
 [![Docker](https://img.shields.io/docker/v/epurs/psh/latest?label=docker)](https://hub.docker.com/r/epurs/psh)
 
 > 🚀 浏览器 SSH 跳板机 - 在受限网络中通过 Web 安全连接 SSH 服务器
