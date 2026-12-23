@@ -2,15 +2,31 @@
 
 ## 发布流程
 
-### 自动触发条件
+Gitea 工作流仅支持手动/API dispatch，不会因推送 tag 或 PR 自动运行。默认自动构建入口为 GitHub 仓库 `fimreal/psh` 的 GitHub Actions；Gitea 端仅在需要时手动执行。
+
+### 触发方式
 
 | 事件 | 触发的工作流 |
 |------|-------------|
-| Push to `main` | ❌ 不触发构建 |
-| Pull Request | ✅ 运行测试和构建检查 |
-| Push tag `v*` | ✅ 完整构建、测试、发布 |
+| Push to `main` / tag `v*` | ❌ 不自动触发 |
+| Pull Request | ❌ 不自动触发 |
+| Gitea Actions 页面手动运行 / API dispatch | ✅ 可触发工作流 |
 
-### 发布新版本
+手动/API dispatch 时选择 `refs/tags/vX.Y.Z` 才会运行 Docker 镜像与 Release 作业；选择分支只运行测试。工作流没有声明 dispatch 输入参数，API 调用方通过 `ref` 指定分支或 tag。
+
+Gitea API 示例（需使用有 Actions 权限的认证信息；不要将 token 写入脚本或仓库）：
+
+```bash
+curl -X POST \\
+  -H "Authorization: token $GITEA_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"ref":"v1.0.0"}' \\
+  "https://git.epurs.com/api/v1/repos/gitops/psh/actions/workflows/build.yml/dispatches"
+```
+
+## 发布新版本
+
+默认发布请按 GitHub `fimreal/psh` 的 Actions 流程观察构建结果。仅需手动运行 Gitea 版本时，先推送 tag，再在 Gitea Actions 页面选择该 tag，或按上方 API 示例 dispatch。
 
 ```bash
 # 1. 确保代码已提交
