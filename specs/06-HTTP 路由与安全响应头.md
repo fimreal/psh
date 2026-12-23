@@ -104,9 +104,8 @@ psh 以单进程提供页面、静态资源、认证接口与 WebSocket 端点�
 
 ## 任务清单
 
-- [ ] 决定 `static/app.js` 的去留：删除，或补 `/api/hosts` 路由后接入（当前它是死代码）
-- [ ] 明确 `/static/index.html` 是否应继续可访问（当前可访问且走 1 小时缓存）
-- [ ] 考虑给 `style-src` 去掉 `unsafe-inline`（需确认 xterm.js 内联样式的必要性）
+- [x] 删除未加载的 `static/app.js`，不引入 `/api/hosts` 与 `connect` API
+- [x] 保持静态路由和 CSP 现状；内联样式仍被 xterm.js 使用
 
 ## 已知缺口
 

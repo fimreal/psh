@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automated CI/CD pipeline with Gitea Actions
 - Binary releases for Linux and macOS (amd64, arm64)
 - SHA256 checksums for all release binaries
-- Health check in Docker image
 
 ## [0.1.0] - 2025-04-10
 

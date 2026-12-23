@@ -24,10 +24,10 @@ const (
 type Level string
 
 const (
-	LevelOff          Level = "off"
-	LevelConnection   Level = "connection"
-	LevelCommand      Level = "command"
-	LevelCommandFull  Level = "command-full"
+	LevelOff         Level = "off"
+	LevelConnection  Level = "connection"
+	LevelCommand     Level = "command"
+	LevelCommandFull Level = "command-full"
 )
 
 type Event struct {

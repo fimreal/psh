@@ -148,26 +148,25 @@ func (h *Handler) LoginHandler(c *gin.Context) {
 		return
 	}
 
+	// Limit request body size to prevent DoS
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
+	var req LoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+		return
+	}
+
 	// Check if captcha is required
 	if h.loginLimiter.RequiresCaptcha(clientIP) {
-		// Limit request body size to prevent DoS
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
-
-		var req LoginRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
-			return
-		}
-
 		// Verify captcha if provided
 		if req.CaptchaKey == "" || req.CaptchaAnswer == 0 {
 			// Generate new captcha challenge
 			key, question := h.loginLimiter.GenerateCaptcha(clientIP)
 			c.JSON(http.StatusUnauthorized, gin.H{
-				"error":          "Captcha required",
-				"captcha_key":    key,
+				"error":            "Captcha required",
+				"captcha_key":      key,
 				"captcha_question": question,
-				"captcha_needed": true,
+				"captcha_needed":   true,
 			})
 			return
 		}
@@ -183,15 +182,6 @@ func (h *Handler) LoginHandler(c *gin.Context) {
 			})
 			return
 		}
-	}
-
-	// Limit request body size to prevent DoS
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
-
-	var req LoginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
-		return
 	}
 
 	if !h.authService.VerifyPassword(req.Password) {

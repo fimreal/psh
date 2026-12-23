@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   psh:
-    image: ${DOCKER_USERNAME:-yourusername}/psh:${DOCKER_TAG:-latest}
+    image: epurs/psh:${DOCKER_TAG:-latest}
     container_name: psh
     restart: unless-stopped
 
@@ -29,8 +29,7 @@ services:
       - PSH_HOST=0.0.0.0
       - PSH_PORT=8443
       - PSH_JWT_SECRET=${PSH_JWT_SECRET:-}  # 留空则自动生成
-      - PSH_JWT_EXPIRE=86400  # 24小时
-      - PSH_SSH_CONFIG=/root/.ssh/config
+      - PSH_JWT_EXPIRE=14400  # 4小时
       - PSH_AUDIT_LOG=/var/log/psh/audit.jsonl
       - PSH_AUTO_CERTS=true  # 自动生成自签名证书
 
@@ -40,15 +39,8 @@ services:
       # - PSH_AUTO_CERTS=false
 
       # 日志级别
-      - RUST_LOG=info
 
     # 健康检查
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8443/"]
-      interval: 30s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
 
     # 安全配置
     security_opt:

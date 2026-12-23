@@ -11,12 +11,12 @@ import (
 
 // LoginAttempt tracks failed login attempts per IP
 type LoginAttempt struct {
-	Count           int
-	FirstSeen       time.Time
-	LockedUntil     time.Time
-	CaptchaKey      string    // Key for the current captcha challenge
-	CaptchaLevel    int       // Number of captcha failures
-	CaptchaExpires  time.Time // Rate limit for captcha generation
+	Count          int
+	FirstSeen      time.Time
+	LockedUntil    time.Time
+	CaptchaKey     string    // Key for the current captcha challenge
+	CaptchaLevel   int       // Number of captcha failures
+	CaptchaExpires time.Time // Rate limit for captcha generation
 }
 
 // CaptchaChallenge represents a captcha challenge
@@ -198,9 +198,9 @@ func (l *LoginLimiter) GenerateCaptcha(ip string) (key string, question string) 
 	// Generate random numbers using crypto/rand (larger range for harder brute-force)
 	a, _ := rand.Int(rand.Reader, big.NewInt(50))
 	b, _ := rand.Int(rand.Reader, big.NewInt(50))
-	aVal := int(a.Int64()) + 10  // 10-59
-	bVal := int(b.Int64()) + 10  // 10-59
-	answer := aVal + bVal        // 20-118
+	aVal := int(a.Int64()) + 10 // 10-59
+	bVal := int(b.Int64()) + 10 // 10-59
+	answer := aVal + bVal       // 20-118
 
 	// Generate random key
 	keyBytes := make([]byte, 16)
