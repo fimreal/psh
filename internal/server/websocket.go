@@ -271,11 +271,9 @@ func (c *WSClient) processInput(data []byte) {
 		switch b {
 		case '\r', '\n': // Enter key
 			if len(c.commandBuf) > 0 {
-				cmd := string(c.commandBuf)
-				// Trim leading/trailing whitespace
-				cmd = trimCommand(cmd)
-				if cmd != "" {
-					if err := c.auditLogger.LogCommand(c.sessionID, c.host, cmd); err != nil {
+				rawCmd := string(c.commandBuf)
+				if trimCommand(rawCmd) != "" {
+					if err := c.auditLogger.LogCommand(c.sessionID, c.host, rawCmd); err != nil {
 						log.Warnw("Failed to log command", "error", err)
 					}
 				}
@@ -285,7 +283,7 @@ func (c *WSClient) processInput(data []byte) {
 			if len(c.commandBuf) > 0 {
 				c.commandBuf = c.commandBuf[:len(c.commandBuf)-1]
 			}
-		case 0x03: // Ctrl+C
+		case 0x03, 0x15: // Ctrl+C / Ctrl+U
 			c.commandBuf = c.commandBuf[:0] // Clear buffer
 		default:
 			// Only buffer printable ASCII (ignore control sequences)

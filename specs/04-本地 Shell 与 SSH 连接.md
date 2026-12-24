@@ -90,7 +90,7 @@
 3. **跨浏览器与重启隔离**：换浏览器、开无痕窗口或服务端重启后，新会话没有其他浏览器的历史；同一浏览器刷新后通过自己的 `localStorage` 保留本地缓存。
 4. 最大条数由 `--history-max` / `PSH_HISTORY_MAX`（默认 500）限制单会话内存上限，前端 `localStorage` 同步上限 500 条；超出时丢弃最旧条目，去重时将相同命令移到末尾（`internal/shell/history.go:111-126`）。
 5. 提交命令时先过滤并写入当前会话 `HistoryStore`、触发 `OnHistoryAdd`（`history -c`/`--clear` 不触发 `OnHistoryAdd`），再更新 `cmdHistory` 与 `historyIdx`（`internal/shell/editor.go:1120-1159`）。
-6. 敏感与非法命令过滤：`IsSensitiveCommand` 在提交与 `history_sync` 导入两侧均生效，过滤前导空白（HISTCONTROL `ignorespace` 约定）、空行、NUL、换行/ANSI/OSC 等 C0/C1 控制字符、超长命令（>4096 字节）、PEM 私钥头、`Authorization:`/`Bearer `、URL 内嵌凭据、`sshpass`，以及含 `password`/`token`/`secret`/`api_key`/`private_key` 等关键字的参数与赋值（`internal/shell/history.go:53-102,163-245`）。
+6. 敏感与非法命令过滤：`shell.IsSensitiveCommand` 复用 `audit.IsSensitiveCommand`（`internal/audit/sensitive.go`），在提交、`history_sync` 导入与审计日志记录三侧保持一致，过滤前导空白（HISTCONTROL `ignorespace` 约定）、空行、NUL、换行/ANSI/OSC 等 C0/C1 控制字符、超长命令（>4096 字节）、PEM 私钥头、`Authorization:`/`Bearer `、URL 内嵌凭据、`sshpass`，以及含 `password`/`token`/`secret`/`api_key`/`private_key` 等关键字的参数与赋值（`internal/shell/history.go`、`internal/audit/sensitive.go`）。
 7. `navigateHistory` 在离开底部槽位时保存当前草稿 `savedLine`，索引等于 `len(cmdHistory)` 时恢复；切换用 `redraw()` 原子重绘（`internal/shell/editor.go:756-801`）。
 
 ### SSH 参数解析

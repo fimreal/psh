@@ -148,12 +148,28 @@ func TestWebSocketHistoryClientIsolationAndNoServerPersistence(t *testing.T) {
 	sendWSInput(t, connA1, "\x17\x19")
 	readWSUntil(t, connA1, "$ help", 2*time.Second)
 
-	// Sensitive command must NOT emit history_add or enter history.
-	sendWSInput(t, connA1, "\x03PSH_PASSWORD=supersecret\r")
-	capSensitive := readWSUntil(t, connA1, "Unknown command:", 2*time.Second)
-	if len(capSensitive.historyAdded) != 0 {
-		t.Fatalf("sensitive command emitted history_add: %v", capSensitive.historyAdded)
+	// Sensitive commands must NOT emit history_add, enter history, or leak into command-full audit logs.
+	sensitiveInputs := []struct {
+		cmd       string
+		forbidden string
+	}{
+		{"PSH_PASSWORD=supersecret", "supersecret"},
+		{"export API_TOKEN=tok_audit_999", "tok_audit_999"},
+		{"curl https://admin:url_s3cr3t@example.com/repo.git", "url_s3cr3t"},
+		{"cmd --password flag_secret host", "flag_secret"},
+		{" hidden_leading_space_secret", "hidden_leading_space_secret"},
 	}
+	for _, tc := range sensitiveInputs {
+		sendWSInput(t, connA1, "\x03"+tc.cmd+"\r")
+		capSensitive := readWSUntil(t, connA1, "Unknown command:", 2*time.Second)
+		if len(capSensitive.historyAdded) != 0 {
+			t.Fatalf("sensitive command %q emitted history_add: %v", tc.cmd, capSensitive.historyAdded)
+		}
+	}
+
+	// Newline + ANSI payload sent over WS must never break JSONL framing or inject ESC into audit logs.
+	sendWSInput(t, connA1, "\x03help\x1b]0;ansi_title\x07\n")
+	readWSUntil(t, connA1, "Available Commands:", 2*time.Second)
 
 	sendWSInput(t, connA1, "\x04")
 	readWSUntil(t, connA1, "Goodbye!", 2*time.Second)
@@ -227,4 +243,48 @@ func TestWebSocketHistoryClientIsolationAndNoServerPersistence(t *testing.T) {
 
 	// Confirm zero history files were created anywhere under server HOME or XDG_CACHE_HOME.
 	assertNoServerHistoryFile(t, tmpDir)
+
+	// Flush audit log and verify no passwords, tokens, URL credentials, or raw ESC leaked into command-full audit log.
+	_ = connB.Close()
+	_ = connA2.Close()
+	ts.Close()
+	if err := auditLogger.Close(); err != nil {
+		t.Fatalf("auditLogger.Close failed: %v", err)
+	}
+
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log %s: %v", auditPath, err)
+	}
+	auditContent := string(auditBytes)
+	for _, tc := range sensitiveInputs {
+		if strings.Contains(auditContent, tc.forbidden) {
+			t.Fatalf("audit log leaked sensitive value %q:\n%s", tc.forbidden, auditContent)
+		}
+	}
+	if strings.ContainsRune(auditContent, '\x1b') {
+		t.Fatalf("audit log contained raw ESC byte:\n%q", auditContent)
+	}
+
+	var sawHelp, sawRedacted bool
+	for i, line := range strings.Split(strings.TrimSpace(auditContent), "\n") {
+		var ev audit.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("audit log line %d invalid JSON (%q): %v", i, line, err)
+		}
+		if ev.Type == audit.EventCommand {
+			if ev.Command == "help" {
+				sawHelp = true
+			}
+			if ev.Command == audit.RedactedCommand {
+				sawRedacted = true
+			}
+		}
+	}
+	if !sawHelp {
+		t.Fatalf("expected normal 'help' command in audit log:\n%s", auditContent)
+	}
+	if !sawRedacted {
+		t.Fatalf("expected sensitive commands to be redacted as %q in audit log:\n%s", audit.RedactedCommand, auditContent)
+	}
 }

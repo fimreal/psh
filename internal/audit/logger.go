@@ -47,6 +47,7 @@ type Logger struct {
 	mu          sync.Mutex
 	eventChan   chan Event
 	done        chan struct{}
+	closeOnce   sync.Once
 	wg          sync.WaitGroup
 	batchSize   int
 	batchWindow time.Duration
@@ -110,18 +111,21 @@ func NewLogger(path string, level Level) (*Logger, error) {
 }
 
 func (l *Logger) Close() error {
-	// Signal async writer to stop
-	if l.done != nil {
-		close(l.done)
-		l.wg.Wait()
-	}
+	var closeErr error
+	l.closeOnce.Do(func() {
+		// Signal async writer to stop
+		if l.done != nil {
+			close(l.done)
+			l.wg.Wait()
+		}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.file != nil && l.path != "-" {
-		return l.file.Close()
-	}
-	return nil
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.file != nil && l.path != "-" {
+			closeErr = l.file.Close()
+		}
+	})
+	return closeErr
 }
 
 // asyncWriter handles batched writes in a background goroutine
@@ -156,9 +160,19 @@ func (l *Logger) asyncWriter() {
 	for {
 		select {
 		case <-l.done:
-			// Flush remaining events before shutdown
-			flush()
-			return
+			// Drain any remaining buffered events before shutdown
+			for {
+				select {
+				case event := <-l.eventChan:
+					event.Timestamp = time.Now().UTC().Format(time.RFC3339)
+					if data, err := json.Marshal(event); err == nil {
+						batch = append(batch, append(data, '\n'))
+					}
+				default:
+					flush()
+					return
+				}
+			}
 		case event := <-l.eventChan:
 			event.Timestamp = time.Now().UTC().Format(time.RFC3339)
 			data, err := json.Marshal(event)
@@ -230,19 +244,32 @@ func (l *Logger) LogDisconnection(sessionID, host string) error {
 // LogCommand logs a command based on audit level:
 // - command: only command name (first word)
 // - command-full: full command with arguments
+// Sensitive commands (passwords, tokens, URL credentials, private keys, or control
+// sequences) are always redacted to RedactedCommand across all command audit levels.
 func (l *Logger) LogCommand(sessionID, host, command string) error {
 	// Skip if level is connection-only or off
 	if l.level == LevelConnection || l.level == LevelOff {
 		return nil
 	}
 
-	// Strip arguments if level is "command"
-	if l.level == LevelCommand {
-		command = extractCommandName(command)
+	if strings.TrimSpace(command) == "" {
+		return nil
 	}
 
-	// Sanitize command to prevent log injection
-	command = sanitizeForLog(command)
+	if IsSensitiveCommand(command) {
+		command = RedactedCommand
+	} else {
+		command = strings.TrimSpace(command)
+		// Strip arguments if level is "command"
+		if l.level == LevelCommand {
+			command = extractCommandName(command)
+		}
+		// Sanitize command to prevent log injection
+		command = sanitizeForLog(command)
+		if command == "" {
+			return nil
+		}
+	}
 
 	return l.writeEvent(Event{
 		Type:      EventCommand,
