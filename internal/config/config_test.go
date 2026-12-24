@@ -33,3 +33,13 @@ func TestLoadPasswordsFromFile(t *testing.T) {
 		t.Fatalf("got %#v", got)
 	}
 }
+
+func TestConfigHasNoServerHistoryFileField(t *testing.T) {
+	cfgType := reflect.TypeOf(Config{})
+	if _, ok := cfgType.FieldByName("HistoryFile"); ok {
+		t.Fatal("Config must not expose HistoryFile; server-side history persistence is disallowed")
+	}
+	if _, ok := cfgType.FieldByName("HistoryMaxSize"); !ok {
+		t.Fatal("Config must retain HistoryMaxSize for per-session history bounding")
+	}
+}

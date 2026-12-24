@@ -93,8 +93,9 @@ docker-compose up -d
 | `PSH_TLS_CERT` | | - | TLS 证书路径 |
 | `PSH_TLS_KEY` | | - | TLS 私钥路径 |
 | `PSH_AUTO_CERTS` | | `true` | 自动生成自签名证书 |
-| `PSH_HISTORY_FILE` | | `<cache>/psh/history.json` | 本地伪终端历史缓存路径（留空禁用磁盘持久化） |
-| `PSH_HISTORY_MAX` | | `500` | 本地伪终端历史最大保留条数 |
+| `PSH_HISTORY_MAX` | | `500` | 单会话本地伪终端命令历史最大保留条数（仅当前会话内存与客户端浏览器 `localStorage`，服务端不落盘、不跨会话共享） |
+
+> 命令历史隔离说明：本地伪终端历史仅保存在当前浏览器的 `localStorage`（`psh_cmd_history`）与当前 WebSocket 会话内存中，服务端不再生成或保留历史文件，不同浏览器或无痕窗口之间互不可见；执行 `history -c` 可同时清空当前会话与浏览器本地缓存。旧版本 `v0.2.10` 及之前可能在服务端生成的 `<UserCacheDir>/psh/history.json`（如 Linux `~/.cache/psh/history.json`、macOS `~/Library/Caches/psh/history.json` 或容器 `/root/.cache/psh/history.json`）需手动删除。
 
 ### SSH 配置示例
 
@@ -308,6 +309,12 @@ Token 会通过 `Set-Cookie` 返回（HttpOnly Cookie）。
   "cols": 120,
   "rows": 40
 }
+
+// 建连时同步当前浏览器的本地伪终端历史（每会话最多一次）
+{
+  "type": "history_sync",
+  "history": ["help", "ssh web-server"]
+}
 ```
 
 **服务器 → 客户端**
@@ -324,6 +331,17 @@ Token 会通过 `Set-Cookie` 返回（HttpOnly Cookie）。
   "type": "connected",
   "session_id": "<uuid>",
   "host": "<host>"
+}
+
+// 通知当前浏览器追加本地伪终端命令历史（已过滤敏感命令）
+{
+  "type": "history_add",
+  "command": "ssh web-server"
+}
+
+// 通知当前浏览器清空本地伪终端命令历史（history -c）
+{
+  "type": "history_clear"
 }
 ```
 

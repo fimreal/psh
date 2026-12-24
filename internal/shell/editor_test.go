@@ -2,16 +2,16 @@ package shell
 
 import (
 	"io"
-	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-func newTestSession(t *testing.T, store *HistoryStore) *Session {
+func newTestSession(t *testing.T) *Session {
 	t.Helper()
-	s := NewSessionWithHistory([]string{"127.0.0.0/8"}, false, false, store)
+	s := NewSession([]string{"127.0.0.0/8"}, false, false)
 	s.Start()
 	drainOutput(s)
 	return s
@@ -57,7 +57,7 @@ func currentCursor(s *Session) int {
 }
 
 func TestHistoryNavigationBugFixes(t *testing.T) {
-	s := newTestSession(t, nil)
+	s := newTestSession(t)
 	defer s.Close()
 
 	// Regression: single command followed by Up arrow previously did nothing (historyIdx off-by-one).
@@ -117,26 +117,61 @@ func TestHistoryNavigationBugFixes(t *testing.T) {
 	}
 }
 
-func TestHistoryPreloadedFromStore(t *testing.T) {
-	store := NewHistoryStore(filepath.Join(t.TempDir(), "history.json"), 100)
-	store.Add("ssh prod-1")
-	store.Add("ssh prod-2")
+func TestHistoryLoadAndSessionIsolation(t *testing.T) {
+	s1 := newTestSession(t)
+	defer s1.Close()
 
-	s := newTestSession(t, store)
-	defer s.Close()
+	var added []string
+	cleared := 0
+	s1.OnHistoryAdd = func(cmd string) { added = append(added, cmd) }
+	s1.OnHistoryClear = func() { cleared++ }
 
-	writeAll(t, s, "\x1b[A")
-	if got := currentLine(s); got != "ssh prod-2" {
-		t.Fatalf("first Up with preloaded store = %q, want %q", got, "ssh prod-2")
+	// Seed session 1 from client-provided history (as if from Browser A localStorage).
+	if n := s1.LoadHistory([]string{"ssh prod-1", "PSH_PASSWORD=secret", "ssh prod-2"}); n != 2 {
+		t.Fatalf("LoadHistory returned %d, want 2", n)
 	}
-	writeAll(t, s, "\x1b[A")
-	if got := currentLine(s); got != "ssh prod-1" {
-		t.Fatalf("second Up with preloaded store = %q, want %q", got, "ssh prod-1")
+
+	writeAll(t, s1, "\x1b[A")
+	if got := currentLine(s1); got != "ssh prod-2" {
+		t.Fatalf("first Up with synced history = %q, want %q", got, "ssh prod-2")
+	}
+	writeAll(t, s1, "\x1b[A")
+	if got := currentLine(s1); got != "ssh prod-1" {
+		t.Fatalf("second Up with synced history = %q, want %q", got, "ssh prod-1")
+	}
+
+	// Execute a command and a sensitive command in session 1.
+	writeAll(t, s1, "\x03help\r")
+	writeAll(t, s1, "PSH_PASSWORD=topsecret\r")
+	if !reflect.DeepEqual(added, []string{"help"}) {
+		t.Fatalf("OnHistoryAdd got %v, want [help]", added)
+	}
+
+	// A second session (Browser B / incognito) must start completely isolated and empty.
+	s2 := newTestSession(t)
+	defer s2.Close()
+
+	writeAll(t, s2, "\x1b[A")
+	if got := currentLine(s2); got != "" {
+		t.Fatalf("isolated session Up arrow = %q, want empty", got)
+	}
+	out2 := writeAll(t, s2, "\x12prod")
+	if !strings.Contains(out2, "(failed reverse-i-search)`prod': ") {
+		t.Fatalf("isolated session Ctrl+R should fail to match s1 history, got: %q", out2)
+	}
+
+	// history -c triggers OnHistoryClear without emitting history_add for "history -c".
+	writeAll(t, s1, "history -c\r")
+	if cleared != 1 {
+		t.Fatalf("OnHistoryClear count = %d, want 1", cleared)
+	}
+	if !reflect.DeepEqual(added, []string{"help"}) {
+		t.Fatalf("history -c should not invoke OnHistoryAdd, got %v", added)
 	}
 }
 
 func TestLineEditingShortcutsAndKillYank(t *testing.T) {
-	s := newTestSession(t, nil)
+	s := newTestSession(t)
 	defer s.Close()
 
 	// Type, move left/right, insert in middle, Ctrl+A/E, UTF-8 support.
@@ -209,14 +244,9 @@ func TestLineEditingShortcutsAndKillYank(t *testing.T) {
 }
 
 func TestReverseIncrementalSearch(t *testing.T) {
-	store := NewHistoryStore("", 100)
-	store.Add("ssh root@prod-1")
-	store.Add("help")
-	store.Add("ssh admin@prod-2")
-	store.Add("clear")
-
-	s := newTestSession(t, store)
+	s := newTestSession(t)
 	defer s.Close()
+	s.LoadHistory([]string{"ssh root@prod-1", "help", "ssh admin@prod-2", "clear"})
 
 	// Type draft then enter Ctrl+R.
 	writeAll(t, s, "draft")
@@ -270,8 +300,7 @@ func TestReverseIncrementalSearch(t *testing.T) {
 }
 
 func TestCtrlCAndCtrlDAndClearAndHistoryCommand(t *testing.T) {
-	store := NewHistoryStore(filepath.Join(t.TempDir(), "history.json"), 100)
-	s := newTestSession(t, store)
+	s := newTestSession(t)
 	defer s.Close()
 
 	// Ctrl+C cancels current input and shows fresh prompt.
@@ -290,7 +319,7 @@ func TestCtrlCAndCtrlDAndClearAndHistoryCommand(t *testing.T) {
 		t.Fatalf("clear output = %q, want \\x1b[2J\\x1b[H$ ", out)
 	}
 
-	// history displays saved commands, and history -c clears both memory and disk.
+	// history displays saved commands, and history -c clears session history.
 	writeAll(t, s, "help\r")
 	out = writeAll(t, s, "history\r")
 	if !strings.Contains(out, "clear") || !strings.Contains(out, "help") {
@@ -301,8 +330,8 @@ func TestCtrlCAndCtrlDAndClearAndHistoryCommand(t *testing.T) {
 	if !strings.Contains(out, "History cleared.") {
 		t.Fatalf("history -c output = %q", out)
 	}
-	if store.Len() != 0 {
-		t.Fatalf("store len after history -c = %d, want 0", store.Len())
+	if s.history.Len() != 0 {
+		t.Fatalf("history len after history -c = %d, want 0", s.history.Len())
 	}
 
 	// Ctrl+D on empty line exits session cleanly and delivers Goodbye before EOF.
@@ -340,9 +369,11 @@ func TestCtrlCAndCtrlDAndClearAndHistoryCommand(t *testing.T) {
 }
 
 func TestPasswordPromptSafetyAndCancellation(t *testing.T) {
-	store := NewHistoryStore(filepath.Join(t.TempDir(), "history.json"), 100)
-	s := newTestSession(t, store)
+	s := newTestSession(t)
 	defer s.Close()
+
+	var added []string
+	s.OnHistoryAdd = func(cmd string) { added = append(added, cmd) }
 
 	s.promptPassword()
 	drainOutput(s)
@@ -364,13 +395,13 @@ func TestPasswordPromptSafetyAndCancellation(t *testing.T) {
 	if s.IsAwaitingPassword() {
 		t.Fatal("expected IsAwaitingPassword() == false after Ctrl+C")
 	}
-	if store.Len() != 0 {
-		t.Fatalf("password must never be written to history store, got len=%d", store.Len())
+	if s.history.Len() != 0 || len(added) != 0 {
+		t.Fatalf("password must never enter history, got len=%d added=%v", s.history.Len(), added)
 	}
 }
 
 func TestStreamingParserEdgeCasesAndTabComplete(t *testing.T) {
-	s := newTestSession(t, nil)
+	s := newTestSession(t)
 	defer s.Close()
 
 	s.mu.Lock()
@@ -443,7 +474,7 @@ func TestResizeAndCursorPositionMeasurement(t *testing.T) {
 	}
 
 	// Resize in local shell redraws cleanly and clamps invalid dimensions.
-	s := newTestSession(t, nil)
+	s := newTestSession(t)
 	defer s.Close()
 	writeAll(t, s, "ssh root@very-long-hostname.example.com")
 	if err := s.Resize(20, 10); err != nil {

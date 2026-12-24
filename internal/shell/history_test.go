@@ -1,10 +1,8 @@
 package shell
 
 import (
-	"os"
-	"path/filepath"
 	"reflect"
-	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -35,6 +33,11 @@ func TestIsSensitiveCommand(t *testing.T) {
 		" ssh root@10.0.0.1",
 		"\tssh root@10.0.0.1",
 		"ssh\x00root@host",
+		"ssh\r\nhelp",
+		"ssh \x1b[31mred\x1b[0m",
+		"\x1b]52;c;YWJj\x07",
+		"ssh\x7fhost",
+		"ssh\u009bhost",
 		"sshpass -p hunter2 ssh root@10.0.0.1",
 		"/usr/bin/sshpass -p secret ssh root@10.0.0.1",
 		"PSH_PASSWORD=secret",
@@ -57,26 +60,34 @@ func TestIsSensitiveCommand(t *testing.T) {
 	}
 }
 
-func TestHistoryStorePersistenceAndReload(t *testing.T) {
-	dir := t.TempDir()
-	histPath := filepath.Join(dir, "psh", "history.json")
-
-	store := NewHistoryStore(histPath, 3)
-	if !store.Add("ssh host-a") {
-		t.Fatal("expected ssh host-a to be added")
+func TestHistoryStoreInMemoryDedupEvictionAndClear(t *testing.T) {
+	store := NewHistoryStore(3)
+	if store.MaxSize() != 3 {
+		t.Fatalf("MaxSize() = %d, want 3", store.MaxSize())
 	}
-	if !store.Add("ssh host-b") {
+
+	if got, ok := store.Add("ssh host-a"); !ok || got != "ssh host-a" {
+		t.Fatalf("Add(ssh host-a) = (%q, %v), want (%q, true)", got, ok, "ssh host-a")
+	}
+	if _, ok := store.Add("ssh host-b"); !ok {
 		t.Fatal("expected ssh host-b to be added")
 	}
-	// Sensitive commands must be rejected.
-	if store.Add("PSH_PASSWORD=topsecret") {
+	// Sensitive, leading-space, control-sequence, and overlong commands must be rejected.
+	if _, ok := store.Add("PSH_PASSWORD=topsecret"); ok {
 		t.Fatal("expected sensitive command to be rejected")
 	}
-	if store.Add(" ssh hidden-host") {
+	if _, ok := store.Add(" ssh hidden-host"); ok {
 		t.Fatal("expected leading-space command to be rejected")
 	}
+	if _, ok := store.Add("ssh \x1b]0;evil\x07"); ok {
+		t.Fatal("expected ANSI escape command to be rejected")
+	}
+	if _, ok := store.Add(strings.Repeat("a", maxHistoryEntryLen+1)); ok {
+		t.Fatal("expected overlong command to be rejected")
+	}
+
 	// Re-adding host-a moves it to the end (dedup).
-	if !store.Add("ssh host-a") {
+	if _, ok := store.Add("ssh host-a"); !ok {
 		t.Fatal("expected ssh host-a re-add to succeed")
 	}
 	want := []string{"ssh host-b", "ssh host-a"}
@@ -92,65 +103,44 @@ func TestHistoryStorePersistenceAndReload(t *testing.T) {
 		t.Fatalf("snapshot after eviction = %v, want %v", got, want)
 	}
 
-	// Check restrictive file permissions on Unix.
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(histPath)
-		if err != nil {
-			t.Fatalf("stat history file: %v", err)
-		}
-		if perm := info.Mode().Perm(); perm != 0600 {
-			t.Errorf("history file perm = %o, want 0600", perm)
-		}
+	// Clear must remove all memory entries.
+	store.Clear()
+	if store.Len() != 0 {
+		t.Fatalf("expected 0 entries after clear, got %d", store.Len())
 	}
-
-	// Reload in a fresh HistoryStore instance.
-	reloaded := NewHistoryStore(histPath, 10)
-	if got := reloaded.Snapshot(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("reloaded snapshot = %v, want %v", got, want)
-	}
-
-	// Clear must remove memory and disk entries.
-	if err := reloaded.Clear(); err != nil {
-		t.Fatalf("Clear() failed: %v", err)
-	}
-	if reloaded.Len() != 0 {
-		t.Fatalf("expected 0 entries after clear, got %d", reloaded.Len())
-	}
-	reloaded2 := NewHistoryStore(histPath, 10)
-	if reloaded2.Len() != 0 {
-		t.Fatalf("expected 0 persisted entries after clear, got %d", reloaded2.Len())
+	if got := store.Snapshot(); got != nil {
+		t.Fatalf("expected nil snapshot after clear, got %v", got)
 	}
 }
 
-func TestHistoryStoreLegacyPlainTextLoad(t *testing.T) {
-	dir := t.TempDir()
-	histPath := filepath.Join(dir, "history")
-	content := "ssh alpha\nPSH_PASSWORD=leak\nssh beta\n ssh secret\nssh alpha\n"
-	if err := os.WriteFile(histPath, []byte(content), 0600); err != nil {
-		t.Fatalf("write legacy file: %v", err)
+func TestHistoryStorePrependFiltersAndPreservesExisting(t *testing.T) {
+	store := NewHistoryStore(4)
+	store.Add("ssh live-session-cmd")
+
+	loaded := store.Prepend([]string{
+		"ssh alpha",
+		"PSH_PASSWORD=leak",
+		"ssh beta",
+		" ssh secret",
+		"ssh \x1b[31minject",
+		"ssh alpha",
+		strings.Repeat("x", maxHistoryEntryLen+1),
+	})
+	if loaded != 3 {
+		t.Fatalf("Prepend loaded = %d, want 3 valid entries", loaded)
 	}
 
-	store := NewHistoryStore(histPath, 50)
-	want := []string{"ssh beta", "ssh alpha"}
+	// Existing live session command stays newest after deduped synced entries.
+	want := []string{"ssh beta", "ssh alpha", "ssh live-session-cmd"}
 	if got := store.Snapshot(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("legacy load = %v, want %v", got, want)
+		t.Fatalf("snapshot after Prepend = %v, want %v", got, want)
 	}
-}
 
-func TestHistoryStoreReadOnlyFallback(t *testing.T) {
-	dir := t.TempDir()
-	blocker := filepath.Join(dir, "not-a-dir")
-	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
-		t.Fatalf("write blocker: %v", err)
-	}
-	unwritable := filepath.Join(blocker, "history.json")
-
-	store := NewHistoryStore(unwritable, 10)
-	if !store.Add("ssh fallback-host") {
-		t.Fatal("expected Add to succeed in memory even when disk path is unwritable")
-	}
-	want := []string{"ssh fallback-host"}
-	if got := store.Snapshot(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("snapshot = %v, want %v", got, want)
+	// Respect maxSize when prepending many entries: newest entries win.
+	store2 := NewHistoryStore(2)
+	store2.Prepend([]string{"cmd1", "cmd2", "cmd3", "cmd4"})
+	want2 := []string{"cmd3", "cmd4"}
+	if got := store2.Snapshot(); !reflect.DeepEqual(got, want2) {
+		t.Fatalf("bounded Prepend = %v, want %v", got, want2)
 	}
 }

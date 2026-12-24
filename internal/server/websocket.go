@@ -68,7 +68,8 @@ type WSClient struct {
 	tokenID           string
 	strictHostKey     bool
 	showHostKeyDigest bool
-	historyStore      *shell.HistoryStore
+	historyMaxSize    int
+	historySynced     bool
 }
 
 // TerminalWSHandler handles WebSocket connections for terminal
@@ -141,7 +142,7 @@ func (h *Handler) TerminalWSHandler(c *gin.Context) {
 		tokenID:           tokenID,
 		strictHostKey:     h.strictHostKey,
 		showHostKeyDigest: h.showHostKeyDigest,
-		historyStore:      h.historyStore,
+		historyMaxSize:    h.historyMaxSize,
 	}
 
 	client.handleMessages(h.sshBlacklist)
@@ -152,12 +153,8 @@ func (c *WSClient) handleMessages(sshBlacklist []string) {
 	c.sessionManager.AddSession(c.tokenID)
 	log.Debugw("Session added", "token", c.tokenID, "count", c.sessionManager.GetSessionCount(c.tokenID))
 
-	// Start shell session
-	sess := shell.NewSessionWithHistory(sshBlacklist, c.strictHostKey, c.showHostKeyDigest, c.historyStore)
-	sess.Start()
-	c.session = sess
-
-	// Set callback for SSH connection
+	// Start shell session with strictly isolated per-session in-memory history
+	sess := shell.NewSessionWithHistoryMax(sshBlacklist, c.strictHostKey, c.showHostKeyDigest, c.historyMaxSize)
 	sess.OnSSHConnect = func(host string) {
 		c.sendMessage(WSResponse{
 			Type:      "connected",
@@ -165,6 +162,19 @@ func (c *WSClient) handleMessages(sshBlacklist []string) {
 			Host:      host,
 		})
 	}
+	sess.OnHistoryAdd = func(cmd string) {
+		c.sendMessage(WSResponse{
+			Type:    "history_add",
+			Command: cmd,
+		})
+	}
+	sess.OnHistoryClear = func() {
+		c.sendMessage(WSResponse{
+			Type: "history_clear",
+		})
+	}
+	sess.Start()
+	c.session = sess
 
 	// Log connection
 	if err := c.auditLogger.LogConnection(c.sessionID, c.host, ""); err != nil {
@@ -203,6 +213,8 @@ func (c *WSClient) handleMessages(sshBlacklist []string) {
 			c.handleInput(msg)
 		case "resize":
 			c.handleResize(msg)
+		case "history_sync":
+			c.handleHistorySync(msg)
 		}
 	}
 
@@ -217,6 +229,17 @@ func (c *WSClient) handleMessages(sshBlacklist []string) {
 		log.Warnw("Failed to log disconnection", "error", err)
 	}
 	log.Infow("WebSocket session ended", "session", c.sessionID)
+}
+
+func (c *WSClient) handleHistorySync(msg WSMessage) {
+	if c.session == nil || c.historySynced {
+		return
+	}
+	c.historySynced = true
+	if len(msg.History) == 0 {
+		return
+	}
+	c.session.LoadHistory(msg.History)
 }
 
 func (c *WSClient) handleInput(msg WSMessage) {

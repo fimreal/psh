@@ -1,7 +1,7 @@
 # 终端会话与 WebSocket 协议
 
-- 状态：已核对（QEST-257）
-- 最后核对：QEST-257 工作区变更
+- 状态：已核对（QEST-280）
+- 最后核对：QEST-280 工作区变更
 
 ## 需求
 
@@ -48,12 +48,13 @@
 
 ### 客户端 → 服务端
 
-消息为 JSON 文本帧（`internal/server/handlers.go:271-276`）：
+消息为 JSON 文本帧（`internal/server/handlers.go:262-269`）：
 
 | `type` | 字段 | 处理 |
 |--------|------|------|
 | `input` | `data`：base64（标准编码） | 解码后写入会话；非密码输入态同时送入审计命令缓冲 |
 | `resize` | `cols`、`rows`：整数 | 调整会话终端尺寸 |
+| `history_sync` | `history`：字符串数组 | 将当前浏览器本地缓存的命令历史导入**仅本会话**的内存历史（每条连接最多接受一次，且仅在未建立 SSH 阶段生效；服务端逐条过滤敏感命令、控制字符与超长条目，不落盘、不写入审计日志） |
 | 其他 | — | 解析成功后被忽略（`switch` 无 `default`） |
 
 补充行为：
@@ -67,19 +68,21 @@
 
 ### 服务端 → 客户端
 
-消息为 JSON 文本帧（`internal/server/handlers.go:279-285`）：
+消息为 JSON 文本帧（`internal/server/handlers.go:271-279`）：
 
 | `type` | 字段 | 触发 |
 |--------|------|------|
-| `output` | `data`：base64 | 会话有输出时（`internal/server/websocket.go:331-336`） |
-| `connected` | `session_id`、`host` | SSH 连接建立成功时（`internal/server/websocket.go:167-173`） |
+| `output` | `data`：base64 | 会话有输出时（`internal/server/websocket.go:356-360`） |
+| `connected` | `session_id`、`host` | SSH 连接建立成功时（`internal/server/websocket.go:158-164`） |
+| `history_add` | `command`：字符串 | 本地 Shell 提交通过敏感过滤的非空命令时（不含 `history -c`/`--clear`），通知当前浏览器追加到本地 `localStorage`（`internal/server/websocket.go:165-170`） |
+| `history_clear` | — | 本地 Shell 执行 `history -c` / `history --clear` 时，通知当前浏览器清空本地 `localStorage` 历史（`internal/server/websocket.go:171-175`） |
 | `error` | `message` | **当前无任何发送方**；字段与前端分支都保留 |
 
 `output` 的 `data` 由服务端按 4096 字节缓冲读取后整块 base64 编码（`internal/server/websocket.go:314-338`）。前端必须按 UTF-8 安全方式解码（`static/index.html:349-356`）。
 
 ### 连接生命周期
 
-1. 进入消息循环前：注册会话计数、创建带共享 `HistoryStore` 的本地 Shell 会话并打印欢迎语、设置 SSH 连接回调、记录审计 `connection` 事件、启动输出读取与心跳两个 goroutine（`internal/server/websocket.go:150-188`）。
+1. 进入消息循环前：注册会话计数、创建**独立单会话纯内存历史**的本地 Shell 会话（`NewSessionWithHistoryMax`）、绑定 SSH 连接回调与 `OnHistoryAdd` / `OnHistoryClear` 回调并打印欢迎语、记录审计 `connection` 事件、启动输出读取与心跳两个 goroutine（`internal/server/websocket.go:151-194`）。
 2. 消息循环读取直到出错或对端关闭；非预期关闭错误记日志（`internal/server/websocket.go:190-217`）。
 3. 退出循环后：关闭 `done` 通道、扣减会话计数、关闭会话、记录审计 `disconnection` 事件（`internal/server/websocket.go:218-228`）。
 4. 连接对象在处理器返回时关闭（`internal/server/websocket.go:116-120`）。
@@ -91,18 +94,21 @@ WebSocket 并发限制中间件按 IP 申请槽位，且仅在申请成功时注
 
 ## 接口与数据结构
 
-`WSMessage`（客户端 → 服务端，`internal/server/handlers.go:271-276`）：
+`WSMessage`（客户端 → 服务端，`internal/server/handlers.go:262-269`）：
 
 ```json
-{ "type": "input",  "data": "<base64>" }
-{ "type": "resize", "cols": 120, "rows": 40 }
+{ "type": "input",        "data": "<base64>" }
+{ "type": "resize",       "cols": 120, "rows": 40 }
+{ "type": "history_sync", "history": ["help", "ssh user@host"] }
 ```
 
-`WSResponse`（服务端 → 客户端，`internal/server/handlers.go:279-285`）：
+`WSResponse`（服务端 → 客户端，`internal/server/handlers.go:271-279`）：
 
 ```json
-{ "type": "output",    "data": "<base64>" }
-{ "type": "connected", "session_id": "<uuid>", "host": "<ssh host>" }
+{ "type": "output",        "data": "<base64>" }
+{ "type": "connected",     "session_id": "<uuid>", "host": "<ssh host>" }
+{ "type": "history_add",   "command": "ssh user@host" }
+{ "type": "history_clear" }
 ```
 
 查询参数：`token`（鉴权回退）、`host`（仅用于日志与审计）。

@@ -80,23 +80,26 @@ type Session struct {
 	strictHostKey     bool // Reject unknown hosts instead of auto-accepting
 	showHostKeyDigest bool // Show fingerprint when connecting
 
-	// Command history
-	historyStore *HistoryStore
-	cmdHistory   []string
-	historyIdx   int
-	savedLine    string // line saved before browsing history
+	// Command history (strictly private to this session, in-memory only)
+	history    *HistoryStore
+	cmdHistory []string
+	historyIdx int
+	savedLine  string // line saved before browsing history
 
-	// Callback for SSH connection
-	OnSSHConnect func(host string)
+	// Callbacks
+	OnSSHConnect   func(host string)
+	OnHistoryAdd   func(cmd string)
+	OnHistoryClear func()
 }
 
-// NewSession creates a restricted shell session with in-memory history.
+// NewSession creates a restricted shell session with private in-memory history.
 func NewSession(blacklist []string, strictHostKey, showHostKeyDigest bool) *Session {
-	return NewSessionWithHistory(blacklist, strictHostKey, showHostKeyDigest, nil)
+	return NewSessionWithHistoryMax(blacklist, strictHostKey, showHostKeyDigest, defaultHistoryMaxSize)
 }
 
-// NewSessionWithHistory creates a restricted shell session backed by an optional shared HistoryStore.
-func NewSessionWithHistory(blacklist []string, strictHostKey, showHostKeyDigest bool, historyStore *HistoryStore) *Session {
+// NewSessionWithHistoryMax creates a restricted shell session with private in-memory history
+// bounded to historyMaxSize entries. History is never shared across sessions or persisted on disk.
+func NewSessionWithHistoryMax(blacklist []string, strictHostKey, showHostKeyDigest bool, historyMaxSize int) *Session {
 	s := &Session{
 		outputChan:        make(chan []byte, 256),
 		done:              make(chan struct{}),
@@ -106,15 +109,37 @@ func NewSessionWithHistory(blacklist []string, strictHostKey, showHostKeyDigest 
 		sshBlacklist:      parseBlacklist(blacklist),
 		strictHostKey:     strictHostKey,
 		showHostKeyDigest: showHostKeyDigest,
-		historyStore:      historyStore,
+		history:           NewHistoryStore(historyMaxSize),
 		searchIdx:         -1,
-	}
-	if historyStore != nil {
-		s.cmdHistory = historyStore.Snapshot()
-		s.historyIdx = len(s.cmdHistory)
 	}
 	s.loadSSHConfig()
 	return s
+}
+
+// LoadHistory imports client-provided command history (e.g. from browser localStorage)
+// into this session's private in-memory history. Ignored once SSH is connected.
+func (s *Session) LoadHistory(entries []string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.sshClient != nil {
+		return 0
+	}
+
+	oldLen := len(s.cmdHistory)
+	atBottom := s.historyIdx == oldLen
+	loaded := s.history.Prepend(entries)
+	if loaded == 0 {
+		return 0
+	}
+
+	s.cmdHistory = s.history.Snapshot()
+	if atBottom {
+		s.historyIdx = len(s.cmdHistory)
+	} else if s.historyIdx > len(s.cmdHistory) {
+		s.historyIdx = len(s.cmdHistory)
+	}
+	return loaded
 }
 
 func (s *Session) emit(data []byte) {
@@ -423,20 +448,18 @@ func (s *Session) dispatchCommand(cmd string) {
 
 func (s *Session) handleHistoryCommand(args []string) {
 	if len(args) > 0 && (args[0] == "-c" || args[0] == "--clear") {
-		if s.historyStore != nil {
-			_ = s.historyStore.Clear()
-		}
+		s.history.Clear()
 		s.cmdHistory = nil
 		s.historyIdx = 0
 		s.savedLine = ""
+		if s.OnHistoryClear != nil {
+			s.OnHistoryClear()
+		}
 		s.emit([]byte("\r\nHistory cleared.\r\n"))
 		s.printPrompt()
 		return
 	}
 
-	if s.historyStore != nil {
-		s.syncHistoryFromStore()
-	}
 	if len(s.cmdHistory) == 0 {
 		s.emit([]byte("\r\n(no history)\r\n"))
 		s.printPrompt()
