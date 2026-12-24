@@ -10,7 +10,6 @@ import (
 
 	"github.com/fimreal/psh/internal/audit"
 	"github.com/fimreal/psh/internal/auth"
-	"github.com/fimreal/psh/internal/shell"
 	"github.com/fimreal/psh/static"
 	"github.com/gin-gonic/gin"
 )
@@ -25,10 +24,10 @@ type Handler struct {
 	strictHostKey     bool
 	showHostKeyDigest bool
 	devMode           bool
-	historyStore      *shell.HistoryStore
+	historyMaxSize    int
 }
 
-func NewHandler(authService *auth.Service, auditLogger *audit.Logger, jwtExpire int, loginLimiter *auth.LoginLimiter, sessionManager *auth.SessionManager, sshBlacklist []string, strictHostKey, showHostKeyDigest bool, devMode bool, historyStore *shell.HistoryStore) *Handler {
+func NewHandler(authService *auth.Service, auditLogger *audit.Logger, jwtExpire int, loginLimiter *auth.LoginLimiter, sessionManager *auth.SessionManager, sshBlacklist []string, strictHostKey, showHostKeyDigest bool, devMode bool, historyMaxSize int) *Handler {
 	return &Handler{
 		authService:       authService,
 		auditLogger:       auditLogger,
@@ -39,7 +38,7 @@ func NewHandler(authService *auth.Service, auditLogger *audit.Logger, jwtExpire 
 		strictHostKey:     strictHostKey,
 		showHostKeyDigest: showHostKeyDigest,
 		devMode:           devMode,
-		historyStore:      historyStore,
+		historyMaxSize:    historyMaxSize,
 	}
 }
 
@@ -262,10 +261,11 @@ func (h *Handler) VerifyHandler(c *gin.Context) {
 
 // WSMessage represents a WebSocket message
 type WSMessage struct {
-	Type string `json:"type"`
-	Data string `json:"data,omitempty"`
-	Cols int    `json:"cols,omitempty"`
-	Rows int    `json:"rows,omitempty"`
+	Type    string   `json:"type"`
+	Data    string   `json:"data,omitempty"`
+	Cols    int      `json:"cols,omitempty"`
+	Rows    int      `json:"rows,omitempty"`
+	History []string `json:"history,omitempty"`
 }
 
 // WSResponse represents a WebSocket response
@@ -275,6 +275,7 @@ type WSResponse struct {
 	Data      string `json:"data,omitempty"`
 	Message   string `json:"message,omitempty"`
 	Host      string `json:"host,omitempty"`
+	Command   string `json:"command,omitempty"`
 }
 
 // encodeBase64 encodes data to base64

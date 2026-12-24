@@ -16,7 +16,6 @@ import (
 	"github.com/fimreal/psh/internal/audit"
 	"github.com/fimreal/psh/internal/auth"
 	"github.com/fimreal/psh/internal/config"
-	"github.com/fimreal/psh/internal/shell"
 	tlspkg "github.com/fimreal/psh/pkg/tls"
 	"github.com/fimreal/psh/static"
 	"github.com/gin-gonic/gin"
@@ -48,14 +47,8 @@ func New(cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("failed to initialize audit logger: %w", err)
 	}
 
-	// Initialize local shell history store
-	historyStore := shell.NewHistoryStore(cfg.HistoryFile, cfg.HistoryMaxSize)
-	if cfg.HistoryFile != "" {
-		log.Infow("Local shell history cache initialized", "path", cfg.HistoryFile, "entries", historyStore.Len())
-	}
-
-	// Create handler
-	handler := NewHandler(authService, auditLogger, cfg.JWTExpire, loginLimiter, sessionManager, cfg.SSHBlacklist, cfg.StrictHostKey, cfg.ShowHostKeyDigest, cfg.DevMode, historyStore)
+	// Create handler (local shell history is strictly isolated per session / client browser)
+	handler := NewHandler(authService, auditLogger, cfg.JWTExpire, loginLimiter, sessionManager, cfg.SSHBlacklist, cfg.StrictHostKey, cfg.ShowHostKeyDigest, cfg.DevMode, cfg.HistoryMaxSize)
 
 	return &Server{
 		cfg:            cfg,

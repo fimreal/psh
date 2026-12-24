@@ -1,8 +1,8 @@
 # Web 前端界面
 
-- 状态：已核对（QEST-257）
-- 最后核对：QEST-257 工作区变更
-- 说明：本 spec 描述 `static/index.html` 内联脚本实现的实际页面。`static/app.js` 是未被引用的历史实现，不作为规格依据（见 `00-现状盘点与差异清单.md` 差异 #15）。
+- 状态：已核对（QEST-280）
+- 最后核对：QEST-280 工作区变更
+- 说明：本 spec 描述 `static/index.html` 内联脚本实现的实际页面。`static/app.js` 已在 QEST-257 移除。
 
 ## 需求
 
@@ -80,13 +80,16 @@
 5. 虚拟 ALT 激活且输入为单字符时，前面加 `ESC` 发送并复位修饰键（`static/index.html:845-850`）。
 6. iOS 输入法补偿：在 `.xterm-helper-textarea` 上监听 `input` 事件，`inputType === 'insertText'` 且有 `data` 时，若该数据未在最近 100ms 内通过 `onData`/`sendInput` 发送过，则补发一次（`static/index.html:778-809`）。
 
-### 输出渲染
+### 输出渲染与客户端命令历史缓存
 
-1. `output` 消息：base64 解码后 `term.write`（`static/index.html:760-761`）。
-2. `connected` 消息：更新状态点（`static/index.html:762-764`）。
-3. `error` 消息：红字打印 `Error: <message>`；服务端当前不发该类型（`static/index.html:765-766`）。
-4. JSON 解析失败时把整帧原样 `term.write`（`static/index.html:767-769`）。跨块的多字节 UTF-8 字符会让解码抛异常并落到该分支。
-5. 连接关闭时打印黄字 `Connection closed.`；出错时打印红字 `WebSocket error`（`static/index.html:770-776`）。
+1. `output` 消息：base64 解码后 `term.write`（`static/index.html:856-857`）。
+2. `connected` 消息：更新状态点（`static/index.html:858-860`）。
+3. `history_add` 消息：将服务端校验通过的命令追加并去重写入当前浏览器 `localStorage["psh_cmd_history"]`（写入前重读最新存储避免复活其他标签页已清空的历史；上限 500 条、单条上限 2048 字符，过滤控制字符）（`static/index.html:414-425,861-862`）。
+4. `history_clear` 消息：移除当前浏览器 `localStorage["psh_cmd_history"]`（`static/index.html:427-433,863-864`）。
+5. WebSocket 打开（`ws.onopen`）时，前端从 `localStorage["psh_cmd_history"]` 取最新一批总大小不超过 32KB（UTF-8 字节计数，留足空间低于服务端 64KB 帧上限）的历史条目，发送一次 `{"type":"history_sync","history":[...]}`；隐私模式或存储受限时静默降级（`static/index.html:435-451,846-850`）。
+6. `error` 消息：红字打印 `Error: <message>`；服务端当前不发该类型（`static/index.html:865-866`）。
+7. JSON 解析失败时把整帧原样 `term.write`（`static/index.html:867-869`）。跨块的多字节 UTF-8 字符会让解码抛异常并落到该分支。
+8. 连接关闭时打印黄字 `Connection closed.`；出错时打印红字 `WebSocket error`（`static/index.html:870-876`）。
 
 ### 移动端
 
@@ -117,9 +120,13 @@
 | 登录 | `POST /api/auth/login`，JSON `{password, captcha_key?, captcha_answer?}` |
 | 终端 | `WebSocket <ws|wss>://<host>/ws/terminal` |
 
-WebSocket 发送的消息：`{"type":"resize","cols":N,"rows":M}`、`{"type":"input","data":"<base64>"}`。**不发送** `host` 查询参数，也不发送 `connect` 消息。
+WebSocket 发送的消息：`{"type":"resize","cols":N,"rows":M}`、`{"type":"input","data":"<base64>"}`、`{"type":"history_sync","history":[...]}`（建连时仅在本地存在历史时发送）。**不发送** `host` 查询参数，也不发送 `connect` 消息。
 
-本地存储：`localStorage["psh_fontSize"]`（整数，默认 14）。
+WebSocket 接收的扩展消息：除 `output` / `connected` 外，接收 `{"type":"history_add","command":"..."}` 与 `{"type":"history_clear"}` 维护本浏览器历史缓存。
+
+本地存储：
+- `localStorage["psh_fontSize"]`（整数，默认 14）
+- `localStorage["psh_cmd_history"]`（JSON 字符串数组，当前浏览器独享的本地伪终端命令历史，最多 500 条）
 
 ## 验收标准
 
@@ -132,6 +139,7 @@ WebSocket 发送的消息：`{"type":"resize","cols":N,"rows":M}`、`{"type":"in
 - [x] 触摸设备显示虚拟按键栏，桌面端不显示
 - [x] 桌面端右键可复制选区、全选、粘贴
 - [x] 窗口尺寸变化后终端重新适配并向后端发送 `resize`
+- [x] 同浏览器刷新后通过 `localStorage["psh_cmd_history"]` 恢复本浏览器命令历史；新浏览器/无痕窗口不共享历史；`history -c` 清空本浏览器缓存
 
 ## 任务清单
 

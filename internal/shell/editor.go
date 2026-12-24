@@ -755,14 +755,6 @@ func (s *Session) clearScreenAndRedraw() {
 
 // --- History Navigation ---
 
-func (s *Session) syncHistoryFromStore() {
-	if s.historyStore == nil {
-		return
-	}
-	s.cmdHistory = s.historyStore.Snapshot()
-	s.historyIdx = len(s.cmdHistory)
-}
-
 func (s *Session) navigateHistory(direction int) {
 	s.lastWasKill = false
 	s.tabPressed = false
@@ -1145,23 +1137,24 @@ func (s *Session) submitLine() {
 		return
 	}
 
-	// Persist and update local history BEFORE resetting historyIdx to len(cmdHistory).
-	if s.historyStore != nil {
-		if s.historyStore.Add(rawLine) {
-			s.cmdHistory = s.historyStore.Snapshot()
-		}
-	} else if !IsSensitiveCommand(rawLine) {
-		filtered := s.cmdHistory[:0]
-		for _, existing := range s.cmdHistory {
-			if existing != cmd {
-				filtered = append(filtered, existing)
+	// Update this session's private in-memory history and notify the client
+	// BEFORE resetting historyIdx to len(cmdHistory).
+	if !isHistoryClearCommand(cmd) {
+		if addedCmd, ok := s.history.Add(rawLine); ok {
+			s.cmdHistory = s.history.Snapshot()
+			if s.OnHistoryAdd != nil {
+				s.OnHistoryAdd(addedCmd)
 			}
 		}
-		s.cmdHistory = append(filtered, cmd)
 	}
 	s.historyIdx = len(s.cmdHistory)
 
 	s.dispatchCommand(cmd)
+}
+
+func isHistoryClearCommand(cmd string) bool {
+	parts := strings.Fields(cmd)
+	return len(parts) >= 2 && parts[0] == "history" && (parts[1] == "-c" || parts[1] == "--clear")
 }
 
 func (s *Session) handleNormalEvent(ev inputEvent) {

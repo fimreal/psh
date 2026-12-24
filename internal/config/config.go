@@ -40,9 +40,8 @@ type Config struct {
 	// CORS settings
 	AllowedOrigins []string // Allowed CORS origins
 
-	// Local shell cache settings
-	HistoryFile    string // Path to persisted local shell history cache (empty disables disk cache)
-	HistoryMaxSize int    // Maximum number of local shell history entries
+	// Local shell history settings
+	HistoryMaxSize int // Maximum number of local shell history entries per session
 }
 
 // RunFunc is the function to run after config is loaded
@@ -85,9 +84,6 @@ func Load(run RunFunc) error {
 			}
 			if viper.IsSet("PASSWORD") {
 				cfg.Passwords = viper.GetStringSlice("PASSWORD")
-			}
-			if viper.IsSet("HISTORY_FILE") {
-				cfg.HistoryFile = viper.GetString("HISTORY_FILE")
 			}
 			if viper.IsSet("HISTORY_MAX") {
 				cfg.HistoryMaxSize = viper.GetInt("HISTORY_MAX")
@@ -152,7 +148,6 @@ func Load(run RunFunc) error {
 			cfg.AuditLogPath = expandTilde(cfg.AuditLogPath)
 			cfg.TLSCertPath = expandTilde(cfg.TLSCertPath)
 			cfg.TLSKeyPath = expandTilde(cfg.TLSKeyPath)
-			cfg.HistoryFile = expandTilde(cfg.HistoryFile)
 			if cfg.HistoryMaxSize <= 0 {
 				cfg.HistoryMaxSize = 500
 			}
@@ -193,9 +188,8 @@ func Load(run RunFunc) error {
 	// CORS flags
 	flags.StringSliceVar(&cfg.AllowedOrigins, "allowed-origins", []string{}, "Allowed CORS origins (e.g., https://example.com)")
 
-	// Local shell cache flags
-	flags.StringVar(&cfg.HistoryFile, "history-file", defaultHistoryFilePath(), "Path to local shell command history cache (empty to disable disk persistence)")
-	flags.IntVar(&cfg.HistoryMaxSize, "history-max", 500, "Maximum number of commands to retain in local shell history")
+	// Local shell history flags
+	flags.IntVar(&cfg.HistoryMaxSize, "history-max", 500, "Maximum number of local shell history entries per session")
 
 	viper.AutomaticEnv()
 	viper.SetEnvPrefix("PSH")
@@ -212,16 +206,6 @@ func expandTilde(path string) string {
 		return filepath.Join(home, path[1:])
 	}
 	return path
-}
-
-func defaultHistoryFilePath() string {
-	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
-		return filepath.Join(cacheDir, "psh", "history.json")
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".psh", "history.json")
-	}
-	return ""
 }
 
 // loadPasswordsFromFile reads passwords from a file (one per line)

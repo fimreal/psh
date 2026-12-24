@@ -355,6 +355,100 @@
             return decodeURIComponent(escape(atob(str)));
         }
 
+        const LOCAL_HISTORY_KEY = 'psh_cmd_history';
+        const MAX_LOCAL_HISTORY = 500;
+        const MAX_HISTORY_ENTRY_LEN = 2048;
+        const MAX_HISTORY_SYNC_BYTES = 32768;
+
+        function hasControlChars(str) {
+            for (let i = 0; i < str.length; i++) {
+                const code = str.charCodeAt(i);
+                if ((code < 0x20 && code !== 0x09) || code === 0x7f || (code >= 0x80 && code < 0xa0)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function sanitizeLocalHistory(items) {
+            if (!Array.isArray(items)) return [];
+            const deduped = [];
+            const seen = new Set();
+            for (let i = items.length - 1; i >= 0; i--) {
+                const item = items[i];
+                if (typeof item !== 'string') continue;
+                const trimmed = item.trim();
+                if (!trimmed || trimmed.length > MAX_HISTORY_ENTRY_LEN || hasControlChars(trimmed)) continue;
+                if (seen.has(trimmed)) continue;
+                seen.add(trimmed);
+                deduped.push(trimmed);
+                if (deduped.length >= MAX_LOCAL_HISTORY) break;
+            }
+            deduped.reverse();
+            return deduped;
+        }
+
+        function loadLocalHistory() {
+            try {
+                const raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+                if (!raw) return [];
+                return sanitizeLocalHistory(JSON.parse(raw));
+            } catch (_) {
+                return [];
+            }
+        }
+
+        function saveLocalHistory(entries) {
+            try {
+                const clean = sanitizeLocalHistory(entries);
+                if (clean.length === 0) {
+                    localStorage.removeItem(LOCAL_HISTORY_KEY);
+                } else {
+                    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(clean));
+                }
+            } catch (_) {
+                // Ignore storage quota or private-mode errors
+            }
+        }
+
+        function appendLocalHistory(cmd) {
+            if (typeof cmd !== 'string') return;
+            const trimmed = cmd.trim();
+            if (!trimmed || trimmed.length > MAX_HISTORY_ENTRY_LEN || hasControlChars(trimmed)) return;
+            // Re-read latest storage so entries cleared in another tab are never resurrected.
+            const list = loadLocalHistory().filter(item => item !== trimmed);
+            list.push(trimmed);
+            if (list.length > MAX_LOCAL_HISTORY) {
+                list.splice(0, list.length - MAX_LOCAL_HISTORY);
+            }
+            saveLocalHistory(list);
+        }
+
+        function clearLocalHistory() {
+            try {
+                localStorage.removeItem(LOCAL_HISTORY_KEY);
+            } catch (_) {
+                // Ignore private-mode errors
+            }
+        }
+
+        function buildHistorySyncPayload() {
+            const entries = loadLocalHistory();
+            if (entries.length === 0) return null;
+            const encoder = new TextEncoder();
+            const selected = [];
+            let usedBytes = 40; // JSON envelope overhead
+            for (let i = entries.length - 1; i >= 0; i--) {
+                const encodedLen = encoder.encode(JSON.stringify(entries[i])).length + 1;
+                if (usedBytes + encodedLen > MAX_HISTORY_SYNC_BYTES) break;
+                usedBytes += encodedLen;
+                selected.push(entries[i]);
+            }
+            if (selected.length === 0) return null;
+            selected.reverse();
+            return JSON.stringify({ type: 'history_sync', history: selected });
+        }
+
         const sessions = new Map();
         let activeSessionId = null;
         let sessionCount = 0;
@@ -749,6 +843,11 @@
             ws.onopen = () => {
                 // Send initial terminal size consistently (with bottom margin row adjustment)
                 fitAndSyncSize(term, fitAddon, ws);
+                // Sync browser-local command history into this session only
+                const historyPayload = buildHistorySyncPayload();
+                if (historyPayload && ws.readyState === WebSocket.OPEN) {
+                    ws.send(historyPayload);
+                }
             };
 
             ws.onmessage = e => {
@@ -759,6 +858,10 @@
                     } else if (msg.type === 'connected') {
                         $(`dot-${id}`).classList.add('connected');
                         $(`dot-${id}`).classList.remove('disconnected');
+                    } else if (msg.type === 'history_add') {
+                        appendLocalHistory(msg.command);
+                    } else if (msg.type === 'history_clear') {
+                        clearLocalHistory();
                     } else if (msg.type === 'error') {
                         term.writeln('\x1b[31mError: ' + msg.message + '\x1b[0m');
                     }
